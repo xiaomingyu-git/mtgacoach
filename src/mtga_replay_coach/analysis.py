@@ -260,15 +260,13 @@ def _loss_causes(game: GameSummary, pivots: list[PivotCandidate]) -> list[str]:
         or "damage_to_player" in categories
         or "combat_damage_to_player" in categories
     ):
-        causes.append("Life-total pressure was a major logged factor.")
+        causes.append("The log records life loss or damage. Check whether it came from a payment or a threat.")
     if "poison_counters" in categories:
-        causes.append("Poison counters were a major logged factor.")
+        causes.append("Poison counters were recorded. Check how close they came to ending the game.")
     if "player_decision" in categories or "combat_decision" in categories or "combat_options" in categories:
         causes.append("Several player choices happened near high-impact turns and need review.")
     if "closing_turn" in categories:
-        causes.append("The last two to three turns contain the clearest evidence for how the game ended.")
-    if any(pivot.category == "opponent_permanent" for pivot in pivots):
-        causes.append("An opponent permanent resolving onto the battlefield appears important.")
+        causes.append("Check the closing turns for how the game ended, then trace the first relevant decision.")
     if not causes:
         causes.append("The current reduced timeline did not expose a single dominant loss cause.")
     return causes
@@ -313,7 +311,7 @@ def _practice_takeaways(
         in {"life_pressure", "damage_to_player", "combat_damage_to_player"}
         for pivot in pivots
     ):
-        takeaways.append("Track the first turn where life-total pressure became hard to recover from.")
+        takeaways.append("Check what caused each life change and when it affected an available line.")
     if any(pivot.category == "poison_counters" for pivot in pivots):
         takeaways.append("Track poison counters as a separate clock from life total.")
     if game.result == "lost":

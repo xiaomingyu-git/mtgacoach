@@ -4,6 +4,8 @@ ReplayCoach 是本地 MTG Arena 复盘工具，主要覆盖 Standard 排位 BO1�
 
 ## 启动与诊断
 
+macOS 桌面版可以在 Finder 双击 `dist/mac-arm64/ReplayCoach.app`（Intel 芯片为 `dist/mac/ReplayCoach.app`）。构建命令见 [README.md](README.md)。Electron 入口在 `desktop/main.cjs`，它启动随应用打包的 `desktop/server.py`，后者复用现有 WSGI 应用。桌面服务使用随机的本地端口，仅接受 Electron 窗口的请求，并随窗口退出。
+
 macOS 可在 Finder 双击 [Open Replay Coach.command](Open%20Replay%20Coach.command)。脚本会查找 Python 3.11+，启动服务并打开浏览器。也可以从项目根目录手动运行。
 
 ```sh
@@ -32,8 +34,10 @@ py -3.11 -m mtga_replay_coach app --open-browser
 | 原始日志和对局解析 | Web 导入先由 `archiver.py` 生成带 SHA-256 的 gzip 归档，再从归档解析。`log_parser.py` 的 `ArenaLogParser` 拆分日志，`GameGrouper` 按 match ID 关联 Arena 游戏引擎（GRE）消息。`card_catalog.py` 用 Arena ID 补充卡名和规则文字。 |
 | 时间线、场面与规则分析 | `reducer.py` 生成事件时间线，`snapshots.py` 还原盘面，`fidelity.py` 补充开局信息和证据缺口。`evidence.py`、`validation.py` 统计覆盖，`analysis.py` 找关键决策，`serializers.py` 组织 API 数据结构。 |
 | SQLite、重解析和维护 | `storage.py` 的 `ReviewStore` 管理 schema、对局详情、缓存及版本。`versioning.py` 比较新旧证据覆盖，供重跑时决定是否提升为当前版本。`maintenance.py` 处理压缩和重复数据整理。 |
-| 外部数据与解牌统计 | `untapped.py` 发现并匹配外部回放。`knowledge.py` 维护环境快照，`meta_match.py` 做套牌匹配。`removal_classifier.py` 和 `removal_analytics.py` 分类解牌并统计实际事件。 |
+| 外部数据 | `untapped.py` 发现并匹配外部回放。`knowledge.py` 维护环境快照，`meta_match.py` 做套牌匹配。 |
 | 报告和 AI 导出 | `reporting.py` 输出 Markdown 报告。`coach_packet.py` 生成脱敏 JSON 和 ZIP，`privacy.py` 提供预览，`release_gates.py` 校验 ZIP 可复现性、脱敏、文件哈希、快照往返和决策证据覆盖。 |
+
+处理对局复盘时遵循 [复盘分析规范](docs/coach/analysis-standard.md)。应用内 AI 和 Coach ZIP 共用 `coach_review.py` 中的分析流程。
 
 ## 数据与维护
 
@@ -43,6 +47,10 @@ py -3.11 -m mtga_replay_coach app --open-browser
 - 原始归档用于重解析。修改解析器或存储时，用旧日志或已有 SQLite 副本验证兼容性。保留观察到的局内证据与环境数据的区别，证据缺失时保留缺失标记。
 
 ## 改动后怎么验证
+
+界面文案的默认语言为简体中文。静态 Web 文案在 `locale_zh_cn.py` 的 `WEB_MESSAGES` 中维护，HTML 使用 `@@nav.review@@`，共享 JavaScript 使用 `t("nav.review")`。动态值通过具名参数传入，并在写入 HTML 前转义。新版和经典版共用模板和目录，组件判断使用 ID、类或数据属性。
+
+`localization.py` 在呈现旧复盘时识别解析器写出的摘要格式，再按语言目录填入回合、区域和原始卡名。新增语言时沿用现有键和格式参数，并补齐目前仍在页面动态文案、CLI、桌面菜单和导出模块中的文字。解析器、数据库、原始 API 和复盘包证据继续使用原始事件值，卡名、卡牌类别和规则文字使用英文。
 
 ```sh
 python3.11 -m mtga_replay_coach doctor

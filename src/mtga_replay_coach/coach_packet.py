@@ -6,10 +6,13 @@ import io
 import json
 import re
 import zipfile
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 from typing import Any
 
 from mtga_replay_coach.card_catalog import CardCatalog
+from mtga_replay_coach.coach_review import COACH_REVIEW_STEPS
+from mtga_replay_coach.reducer import mana_cost_display
 
 
 
@@ -35,6 +38,7 @@ MAX_MECHANIC_WATCHLIST = 48
 MAX_TOKEN_CLAIM_ANCHORS = 32
 MAX_PAYMENT_CLAIM_ANCHORS = 16
 MAX_RULE_GAP_NAMES = 24
+MAX_DAMAGE_WINDOWS = 18
 
 _MECHANIC_KEYWORDS = (
     "prowess",
@@ -263,17 +267,17 @@ def _assembled_packet_files(packet: dict[str, Any]) -> list[dict[str, Any]]:
     files = [
         _file_row(
             START_HERE_FILENAME,
-            _compact_json(start_manifest) + "\n",
-            "LLM-first manifest, prompt, compact turn index, and evidence references.",
+            _compact_json(start_manifest, ensure_ascii=False) + "\n",
+            "AI 复盘入口、提示词、简明回合索引和证据引用。",
         ),
         _file_row(
             ARENA_REPLAY_FILENAME,
-            _compact_json(arena_payload),
-            "Local parsed Arena evidence, snapshots, timeline, and compact coaching indexes.",
+            _compact_json(arena_payload, ensure_ascii=False),
+            "Arena 本地解析的证据、场面快照、时间线和复盘索引。",
         ),
     ]
     files.extend(
-        _file_row(path, _compact_json(value), description)
+        _file_row(path, _compact_json(value, ensure_ascii=False), description)
         for path, value, description in auxiliary_payloads
     )
     content_rows = [_public_file_row(item) for item in files]
@@ -288,8 +292,8 @@ def _assembled_packet_files(packet: dict[str, Any]) -> list[dict[str, Any]]:
     files.append(
         _file_row(
             PACKET_MANIFEST_FILENAME,
-            _compact_json(manifest),
-            "Deterministic file hashes, exact sizes, privacy audit, and source provenance.",
+            _compact_json(manifest, ensure_ascii=False),
+            "文件哈希、精确大小、隐私审计和证据来源。",
         )
     )
     return files
@@ -311,8 +315,8 @@ def _public_file_row(item: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in item.items() if key != "text"}
 
 
-def _compact_json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+def _compact_json(value: Any, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=ensure_ascii)
 
 
 _PACKET_PATH_FIELDS = {
@@ -842,6 +846,7 @@ def _arena_coaching_index(coaching: dict[str, Any]) -> dict[str, Any]:
         "claim_anchors_ref": f"{START_HERE_FILENAME}#/claim_anchors",
         "knowledge_timeline_ref": f"{START_HERE_FILENAME}#/knowledge_timeline",
         "interaction_anchors_ref": f"{START_HERE_FILENAME}#/interaction_anchors",
+        "damage_windows_ref": f"{START_HERE_FILENAME}#/damage_windows",
         "terminal_state_ref": f"{START_HERE_FILENAME}#/terminal_state",
         "card_rules_index_ref": f"{START_HERE_FILENAME}#/card_rules_index",
         "mechanic_watchlist_ref": f"{START_HERE_FILENAME}#/mechanic_watchlist",
@@ -866,6 +871,7 @@ def _arena_replay_payload(packet: dict[str, Any]) -> dict[str, Any]:
         "provenance": packet.get("provenance") or {},
         "task": packet.get("task"),
         "instructions": packet.get("instructions") or [],
+        "analysis_workflow": packet.get("analysis_workflow") or list(COACH_REVIEW_STEPS),
         "privacy_notes": packet.get("privacy_notes") or [],
         "import": packet.get("import") or {},
         "game": packet.get("game") or {},
@@ -923,10 +929,11 @@ def build_coach_packet(
         "created_at": _stable_packet_timestamp(safe_import, game),
         "task": _packet_task(outcome),
         "instructions": _packet_instructions(outcome),
+        "analysis_workflow": list(COACH_REVIEW_STEPS),
         "privacy_notes": [
-            "Raw Arena log text is not included by default.",
-            "API keys and third-party credentials are not included.",
-            "Untapped replay evidence is included only as stored parsed/provenance data.",
+            "默认仅导出解析证据，原始 Arena 日志留在本地。",
+            "API 密钥和第三方凭据留在本地。",
+            "Untapped 回放仅包含已保存的解析结果和来源信息。",
         ],
         "import": {
             "import_id": safe_import.get("import_id"),
@@ -970,7 +977,7 @@ def build_coach_packet(
 
 def markdown_from_coach_packet(packet: dict[str, Any]) -> str:
     manifest = _start_here_manifest(packet)
-    return _compact_json(manifest) + "\n"
+    return _compact_json(manifest, ensure_ascii=False) + "\n"
 
 
 def _start_here_manifest(packet: dict[str, Any]) -> dict[str, Any]:
@@ -1005,16 +1012,17 @@ def _start_here_manifest(packet: dict[str, Any]) -> dict[str, Any]:
         "outcome": outcome,
         "task": _start_here_task(outcome),
         "chatbot_command": _start_here_chatbot_command(outcome),
+        "analysis_workflow": packet.get("analysis_workflow") or list(COACH_REVIEW_STEPS),
         "answer_skeleton": _answer_skeleton(outcome),
         "read_order": [
-            {"file": START_HERE_FILENAME, "purpose": "routing manifest, fidelity index, and compact game index"},
+            {"file": START_HERE_FILENAME, "purpose": "复盘入口、证据完整度索引和简明对局索引"},
             {
                 "file": ARENA_REPLAY_FILENAME,
-                "purpose": "exact parsed Arena log evidence with losslessly normalized snapshots",
+                "purpose": "精确的 Arena 日志解析证据及无损场面快照",
             },
-            {"file": REMOVAL_SNAPSHOT_FILENAME, "purpose": "compact removal/board-wipe context, if present"},
-            {"file": UNTAPPED_REPLAY_FILENAME, "purpose": "replay-confirmed opponent/replay evidence, if present"},
-            {"file": UNTAPPED_META_FILENAME, "purpose": "BO1 Standard matchup/meta context, if present"},
+            {"file": REMOVAL_SNAPSHOT_FILENAME, "purpose": "解牌与扫场参考（如有）"},
+            {"file": UNTAPPED_REPLAY_FILENAME, "purpose": "有回放佐证的对手与对局证据（如有）"},
+            {"file": UNTAPPED_META_FILENAME, "purpose": "标准 BO1 环境和对局参考（如有）"},
         ],
         "files": {
             "start_here": START_HERE_FILENAME,
@@ -1039,6 +1047,7 @@ def _start_here_manifest(packet: dict[str, Any]) -> dict[str, Any]:
         "claim_anchors": coaching.get("claim_anchors") or {},
         "knowledge_timeline": coaching.get("knowledge_timeline") or [],
         "interaction_anchors": coaching.get("interaction_anchors") or [],
+        "damage_windows": coaching.get("damage_windows") or {},
         "terminal_state": coaching.get("terminal_state") or {},
         "card_rules_index": coaching.get("card_rules_index") or [],
         "mechanic_watchlist": coaching.get("mechanic_watchlist") or [],
@@ -1090,106 +1099,95 @@ def _coaching_outcome(game: dict[str, Any] | None) -> str:
 
 def _packet_task(outcome: str) -> str:
     if outcome == "won":
-        return "Analyze this ranked BO1 Standard MTG Arena win and coach the player."
+        return "分析这局 MTG Arena 标准排位 BO1 胜局，并为玩家提供复盘建议。"
     if outcome == "lost":
-        return "Analyze this ranked BO1 Standard MTG Arena loss and coach the player."
-    return "Analyze this ranked BO1 Standard MTG Arena game and coach the player."
+        return "分析这局 MTG Arena 标准排位 BO1 败局，并为玩家提供复盘建议。"
+    return "分析这局 MTG Arena 标准排位 BO1 对局，并为玩家提供复盘建议。"
 
 
 def _packet_instructions(outcome: str) -> list[str]:
     shared = [
-        "Use observed facts as facts and label interpretation separately.",
-        "Do not present inferred opponent cards as observed.",
-        "Use Untapped replay evidence only where untapped-replay.json or the untapped_replay section says it was observed or parsed.",
-        "Call out uncertainty when the log or replay evidence is incomplete.",
+        "区分实际观察到的事实与分析推断。",
+        "将推断出的对手卡牌明确标为推断。",
+        "Untapped 回放证据限于 untapped-replay.json 或 untapped_replay 节明确标记为观察到或已解析的数据。",
+        "日志或回放证据不完整时，指出相关不确定性。",
     ]
     if outcome == "won":
         return [
             *shared,
-            "This game was a win — do not analyze it as a loss.",
-            "Focus on what decided the game, lines that were close, and what to repeat or tighten next time.",
+            "本局结果为胜利。",
+            "分析制胜因素、接近失手的打法，以及下次值得保留或改进的做法。",
         ]
     if outcome == "lost":
         return [
             *shared,
-            "This game was a loss — explain why the loss happened with evidence.",
-            "Focus on actionable decisions, sequencing, role assignment, combat, mulligan, and closing-turn lessons.",
+            "本局结果为落败，请依据证据说明败因。",
+            "聚焦可改进的决策、出牌顺序、攻守角色、战斗、起手牌调度和最后几回合。",
         ]
     return [
         *shared,
-        "Result is unknown — do not invent a win or loss narrative.",
-        "Focus on actionable decisions, sequencing, role assignment, combat, mulligan, and end-game lessons.",
+        "对局结果未知，请按证据描述过程。",
+        "聚焦可改进的决策、出牌顺序、攻守角色、战斗、起手牌调度和终局。",
     ]
 
 
 def _start_here_task(outcome: str) -> str:
     if outcome == "won":
-        return "Coach this ranked BO1 Standard MTG Arena win."
+        return "复盘这局 MTG Arena 标准排位 BO1 胜局。"
     if outcome == "lost":
-        return "Coach this ranked BO1 Standard MTG Arena loss."
-    return "Coach this ranked BO1 Standard MTG Arena game."
+        return "复盘这局 MTG Arena 标准排位 BO1 败局。"
+    return "复盘这局 MTG Arena 标准排位 BO1 对局。"
 
 
 def _start_here_chatbot_command(outcome: str) -> str:
     shared_prefix = (
-        "Use this manifest as the routing and verification layer; do not parse attachments linearly. "
-        "Follow answer_skeleton and rank only the two to four decisions that most changed the player's chances. "
-        "Use decision_window_coverage, decision_windows, and turn_index first. turn_index touches every recorded turn "
-        "but samples events, and decision_windows sample high-signal decisions rather than every decision. If either "
-        "reports omissions on a turn material to a conclusion, inspect its full_evidence_ref before making that claim. "
-        "Use card_rules_index for exact indexed card text and mechanic_watchlist only as a compact math/timing alert. "
-        "Check index_coverage and inspect an incomplete index's full_evidence_ref before a categorical claim. "
-        "Use claim_anchors, knowledge_timeline, interaction_anchors, and terminal_state to verify opening state, public "
-        "knowledge, cast/target/response/resolution order, and closing math. A response spell does not prove it changed "
-        "the preceding spell. Honor decision_timing and never reverse an action already marked committed. "
-        "Apply only the verification_guardrails relevant to claims you will actually make. Deeply simulate alternatives "
-        "only for material best-line, main-mistake, lethal, stabilization, out, probability, or would-not-matter claims. "
-        "Do not reconstruct snapshot tables or Untapped deltas unless a material claim remains unresolved by this manifest. "
-        "Perform preflight_self_audit silently, then revise, narrow, or remove unsupported claims. Use evidence_refs only "
-        "for internal source inspection. In the final answer identify moments naturally by turn, phase, card, and action; "
-        "do not print filenames, JSON pointers, evidence_refs, or a citation appendix unless the user explicitly asks. "
+        "请用简体中文复盘，卡名用英文，按 analysis_workflow 完成分析。需要引用时保留规则原文。"
+        "整局复盘重点分析一到三个影响最大的决策，按 answer_skeleton 组织答案。"
+        "先看 decision_window_coverage、decision_windows 和 turn_index。"
+        "turn_index 覆盖已记录的回合并抽样展示事件。decision_windows 展示高影响决策的样本。"
+        "如果影响结论的回合有遗漏，先查 full_evidence_ref。用 card_rules_index 核对规则原文，"
+        "用 mechanic_watchlist 提醒自己核对数值和时机。查看 index_coverage，索引不完整时先查对应的完整证据。"
+        "用 claim_anchors、knowledge_timeline、interaction_anchors 和 terminal_state 核实开局、"
+        "公开信息、施放与响应的先后顺序、目标、结算和终局计算。出现响应咒语只证明发生了响应。"
+        "用 damage_windows 对照伤害和净生命变化。索引抽样时可按完整时间线补齐。"
+        "遵守 decision_timing，已提交的行动保持固定。应用与结论相关的 verification_guardrails。"
+        "用 before_snapshot_index 定位同回合更早的快照，并核对到行动之间的变化。nearest_snapshot_index 可能包含行动结果。"
+        "涉及最佳打法、主要失误、斩杀、稳住场面、翻盘牌、概率或局面不受影响时，深入验证相关替代线。"
+        "只有影响结论的证据仍未解决时，才重建快照表或核对 Untapped 差异。"
+        "答复前完成 preflight_self_audit，对证据不足的判断作修订、收窄或删除。"
+        "用 evidence_refs 查证。在正文自然指出回合、阶段、卡牌和行动。仅在用户明确要求时输出文件名、JSON 路径或引用清单。"
     )
     shared_suffix = (
-        "Include removal.this_game interactions only when they materially affect the result or a reusable lesson, "
-        "including cast-only or countered non-effects. Treat play_around_context as broader BO1 context only - not "
-        "cards proven in this game's hand. Never merge Arena-observed, Untapped-observed, and inferred/meta opponent "
-        "cards. Honor opponent.corroboration_constraints and coverage_limits. Label interpretation separately from "
-        "facts. Prioritize in-game coaching; do not drift into deckbuilding unless the user asks."
+        "只纳入影响结果或可复用经验的 removal.this_game 互动，包括仅观察到施放或被反击的互动。"
+        "play_around_context 提供更广泛的 BO1 参考。"
+        "分别标注 Arena 观察、Untapped 观察和环境推断的对手卡牌。"
+        "遵守 opponent.corroboration_constraints 与 coverage_limits。区分解释和实际记录的事实。"
+        "优先分析局内决策，按用户要求再讨论构筑。"
     )
     if outcome == "won":
-        middle = (
-            "This game is a win — do not coach it as a loss. "
-            "Explain what happened, why the player won, which choices were high leverage, "
-            "where the game was still close or risky, and what to repeat or improve next time. "
-        )
+        middle = "这是胜局。说明过程、制胜因素、关键决策、险情，以及下次值得保留或改进的做法。"
     elif outcome == "lost":
-        middle = (
-            "Explain what happened, why the loss happened, which choices the evidence suggests are worth reviewing, "
-            "and what to do differently next time. "
-        )
+        middle = "这是败局。说明过程、证据指向的败因、值得回看的决策，以及下次可以怎么做。"
     else:
-        middle = (
-            "Result is unknown — do not invent a win or loss. "
-            "Explain what happened, which choices matter, and what to do next time. "
-        )
+        middle = "对局结果未知。说明已观察到的过程、关键决策和下次可以怎么做。"
     return shared_prefix + middle + shared_suffix
 
 
 def _answer_skeleton(outcome: str = "lost") -> dict[str, Any]:
     shared_guidance = {
-        "what_happened": "Give a two-to-four sentence turning-point recap, not a turn-by-turn transcript.",
+        "what_happened": "用两到四句话概述对局的转折点。",
         "key_decisions": (
-            "Rank the two-to-four highest-leverage decisions. For each, state the recorded choice, a verified alternative, "
-            "why it changes the position, and confidence. Do not discuss low-impact windows for completeness."
+            "按影响排序列出一到三项最关键的决策。逐项说明记录中的选择、经核实的替代打法、"
+            "对局面的影响及置信程度。篇幅留给高影响决策。"
         ),
         "removal_interactions": (
-            "Include only interactions material to the result or a reusable lesson; integrate them into key_decisions "
-            "unless a separate section is clearer."
+            "只写对赛果或可复用经验有实质影响的互动，尽量整合到关键决策（key_decisions）中，"
+            "需要时可单列。"
         ),
-        "next_time": "Give concise, actionable in-game habits from the reviewed decisions and matchup context.",
+        "next_time": "结合复盘决策和对局环境，给出简洁可执行的实战习惯。",
         "uncertainty": (
-            "State only uncertainty that materially limits a conclusion, preferably beside that conclusion rather than "
-            "as a generic coverage dump."
+            "仅说明会实质限制结论的不确定因素，"
+            "优先写在相关结论旁。"
         ),
     }
     if outcome == "won":
@@ -1203,8 +1201,8 @@ def _answer_skeleton(outcome: str = "lost") -> dict[str, Any]:
             "optional_sections": ["close_calls_or_risks", "removal_interactions", "uncertainty"],
             "section_guidance": {
                 **shared_guidance,
-                "why_won": "Explain the main causal reasons for the win; separate interpretation from recorded facts.",
-                "close_calls_or_risks": "Lines that were still close, inefficient, or could have lost under small changes.",
+                "why_won": "解释主要制胜原因，区分日志事实与分析。",
+                "close_calls_or_risks": "仍然惊险、效率较低或在小幅变化下可能失败的打法。",
             },
             "uncertainty_rules": _shared_uncertainty_rules(),
         }
@@ -1231,7 +1229,7 @@ def _answer_skeleton(outcome: str = "lost") -> dict[str, Any]:
         "optional_sections": ["removal_interactions", "uncertainty"],
         "section_guidance": {
             **shared_guidance,
-            "why_lost": "Give an evidence-grounded causal explanation; separate interpretation from recorded facts.",
+            "why_lost": "按证据说明败因，区分日志事实与分析。",
         },
         "uncertainty_rules": _shared_uncertainty_rules(),
     }
@@ -1239,11 +1237,11 @@ def _answer_skeleton(outcome: str = "lost") -> dict[str, Any]:
 
 def _shared_uncertainty_rules() -> list[str]:
     return [
-        "Never invent combat options, opponent hand, or mana posture when coverage_limits say they were not logged.",
-        "Never treat play_around_context or meta lists as cards the opponent had this game unless this_game evidence shows them.",
-        "Keep arena_observed, untapped_observed, and inferred_meta opponent lists separate.",
-        "If opponent.corroboration_constraints are present, do not treat Untapped decks as confirmed for this match.",
-        "Prefer resolved card names; do not invent names for card-grp / object placeholders.",
+        "coverage_limits 标明缺少记录时，将战斗选项、对手手牌和法术力状态标记为未知。",
+        "只有 this_game 的证据可以确认对手这局持有的卡牌。play_around_context 与环境牌表仅供参考。",
+        "分别标明对手卡牌来自 arena_observed、untapped_observed 或 inferred_meta。",
+        "有 opponent.corroboration_constraints 时，核对限制，并将 Untapped 牌表标为尚未确认。",
+        "优先使用已识别的卡名，保留未识别卡牌的 card-grp 或 object 标识。",
     ]
 
 
@@ -1774,6 +1772,7 @@ def _snapshot_manifest(snapshot: dict[str, Any], game_detail: dict[str, Any]) ->
         {
             "snapshot_index": snapshot.get("index"),
             "entry_index": snapshot.get("entry_index"),
+            "turn": snapshot.get("turn"),
             "phase": snapshot.get("phase"),
             "step": snapshot.get("step"),
             "active_player": _seat_role(snapshot.get("active_player"), game_detail),
@@ -1785,6 +1784,7 @@ def _snapshot_manifest(snapshot: dict[str, Any], game_detail: dict[str, Any]) ->
             "graveyards": _zone_card_summary(snapshot.get("graveyards"), game),
             "stack": _card_summary_list(snapshot.get("stack")),
             "exile": _card_summary_list(snapshot.get("exile")),
+            "stack_battlefield_overlap": _stack_battlefield_overlap(snapshot),
             "evidence_refs": [f"{ARENA_REPLAY_FILENAME}#/local_game_detail/snapshots/{snapshot.get('index')}"],
         }
     )
@@ -1810,12 +1810,27 @@ def _card_summary_list(cards: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _stack_battlefield_overlap(snapshot: dict[str, Any]) -> list[int]:
+    battlefield_ids = {
+        card["instance_id"]
+        for cards in (snapshot.get("battlefield") or {}).values()
+        for card in cards
+        if isinstance(card, dict) and isinstance(card.get("instance_id"), int)
+    }
+    return sorted({
+        card["instance_id"] for card in snapshot.get("stack") or []
+        if isinstance(card, dict) and isinstance(card.get("instance_id"), int)
+        and card["instance_id"] in battlefield_ids
+    })
+
+
 def _card_summary(card: dict[str, Any]) -> dict[str, Any]:
-    name = _clean_card_name(card.get("card_name") or card.get("label"))
-    if not name:
-        return {}
+    label = card.get("card_name") or card.get("label")
+    name = _clean_card_name(label) or label or "Unknown object"
     return _drop_empty(
         {
+            "instance_id": card.get("instance_id"),
+            "controller_seat_id": card.get("controller_seat_id"),
             "name": name,
             "mana_cost": card.get("mana_cost"),
             "mana_value": card.get("mana_value"),
@@ -1825,8 +1840,8 @@ def _card_summary(card: dict[str, Any]) -> dict[str, Any]:
             "damage_marked": card.get("damage_marked"),
             "tapped": card.get("is_tapped") if card.get("is_tapped") is not None else card.get("tapped"),
             "attack_target_id": card.get("attack_target_id"),
-            "blocked_by": card.get("blocked_by") or card.get("blockers"),
-            "blocking": card.get("blocking") or card.get("attackers"),
+            "blocked_by": card.get("ordered_blocker_ids") or card.get("blocked_by") or card.get("blockers"),
+            "blocking": card.get("ordered_attacker_ids") or card.get("blocking") or card.get("attackers"),
             "damage_assigned": card.get("damage_assigned"),
             "damage_assignment_amount": card.get("damage_assignment_amount"),
             "damage_assignments": card.get("damage_assignments"),
@@ -1909,6 +1924,7 @@ def _coaching_evidence(
         "claim_anchors": claim_anchors,
         "knowledge_timeline": knowledge_timeline,
         "interaction_anchors": interaction_anchors,
+        "damage_windows": _damage_windows(game_detail),
         "terminal_state": _terminal_state_anchor(game_detail),
         "card_rules_index": card_rules_index,
         "mechanic_watchlist": mechanic_watchlist,
@@ -2038,13 +2054,8 @@ def _claim_anchors(game_detail: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
             )
-        mana_cost = details.get("mana_cost") if isinstance(details.get("mana_cost"), dict) else {}
-        cost_text = mana_cost.get("text") if isinstance(mana_cost.get("text"), str) else None
-        if (
-            (kind == "payment_options" or cost_text)
-            and cost_text
-            and len(payment_events) < MAX_PAYMENT_CLAIM_ANCHORS
-        ):
+        cost_text = _cost_text(details.get("mana_cost"))
+        if cost_text and len(payment_events) < MAX_PAYMENT_CLAIM_ANCHORS:
             package = details.get("decision_package") if isinstance(details.get("decision_package"), dict) else {}
             board = package.get("board_context") if isinstance(package.get("board_context"), dict) else {}
             payment_events.append(
@@ -2146,9 +2157,7 @@ def _compact_index_coverage(
         if kind == "token_created":
             token_count += 1
         details = event.get("details") if isinstance(event.get("details"), dict) else {}
-        mana_cost = details.get("mana_cost") if isinstance(details.get("mana_cost"), dict) else {}
-        cost_text = mana_cost.get("text") if isinstance(mana_cost.get("text"), str) else None
-        if (kind == "payment_options" or cost_text) and cost_text:
+        if _cost_text(details.get("mana_cost")):
             payment_count += 1
 
     card_facts = _card_fact_index(game_detail, card_catalog=card_catalog)
@@ -2417,22 +2426,21 @@ def _mechanic_watchlist(card_rules_index: list[dict[str, Any]]) -> list[dict[str
 def _coach_claim_contract() -> dict[str, Any]:
     return {
         "applies_to": [
-            "best line or main mistake",
-            "lethal or stabilization",
-            "an out or class of outs",
-            "draw probability",
-            "claim that an alternative would not matter",
+            "最佳打法或主要失误",
+            "斩杀或稳住局面",
+            "翻盘牌或一类翻盘牌",
+            "抓牌概率",
+            "替代打法是否会影响结果",
         ],
         "required_support": [
-            "Internal verification from exact evidence refs for the starting state and decision window.",
-            "Mana/cards spent and remaining after the proposed line.",
-            "Exact card text from card_rules_index plus every relevant mechanic_watchlist alert.",
-            "All remaining threats, blockers, scheduled damage, and resulting life/board.",
-            "For outs/probability: named qualifying cards, remaining copies by zone, library size, and exclusions.",
+            "通过具体证据引用核对起始局面和决策窗口。",
+            "替代打法消耗及剩余的法术力和卡牌。",
+            "card_rules_index 中的规则原文，以及所有相关的 mechanic_watchlist 提醒。",
+            "所有剩余威胁、阻挡者、即将造成的伤害及最终生命值与场面。",
+            "涉及翻盘牌或概率时，列出符合条件的牌、各区域的剩余数量、牌库大小和排除项。",
         ],
         "failure_action": (
-            "If any required support is missing, narrow the claim to uncertainty or omit it; never fill the gap with "
-            "a categorical conclusion."
+            "证据不足时，请缩小结论范围、说明不确定性或省略该判断。"
         ),
     }
 
@@ -2463,8 +2471,15 @@ def _event_source_card_name(event: dict[str, Any]) -> str | None:
 def _cost_text(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
-    if isinstance(value, dict) and isinstance(value.get("text"), str):
-        return value.get("text").strip() or None
+    if isinstance(value, dict):
+        items = value.get("items")
+        if isinstance(items, list):
+            display = mana_cost_display(items)
+            if display:
+                return display
+        text = value.get("text")
+        if isinstance(text, str):
+            return text.strip() or None
     return None
 
 
@@ -2484,10 +2499,18 @@ def _interaction_anchors(game_detail: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         identity = name.casefold()
         cast_turn = cast_event.get("turn")
+        cast_details = cast_event.get("details") or {}
+        chain = cast_details.get("resolution_chain") or {}
+        terminal_links = {
+            link["event_id"]: link["role"] for link in chain.get("links") or []
+            if link.get("event_id") and link.get("causal_basis") == "same_spell_instance"
+            and link.get("role") in {"resolved", "countered"}
+        }
         target_refs: list[str] = []
         effect_refs: list[str] = []
         responses: list[dict[str, Any]] = []
         resolution: dict[str, Any] | None = None
+        nearby_resolution: dict[str, Any] | None = None
         same_name_nested_cast = False
         for later_index in range(cast_index + 1, len(timeline)):
             later = timeline[later_index]
@@ -2523,29 +2546,28 @@ def _interaction_anchors(game_detail: dict[str, Any]) -> list[dict[str, Any]]:
                 for marker in ("damage", "destroy", "exile", "sacrifice", "counter")
             ):
                 effect_refs.append(reference)
-            if later_identity == identity and "resolve" in later_kind:
-                resolution = (
-                    {
-                        "status": "ambiguous_same_name_nested_cast",
-                        "summary": _prefer_named_text(str(later.get("summary") or "")),
-                        "evidence_ref": reference,
-                        "rule": (
-                            "A same-name spell was cast before this resolution; without a stable instance link, "
-                            "do not attribute this resolution to either copy/cast categorically."
-                        ),
-                    }
-                    if same_name_nested_cast
-                    else {
-                        "status": "resolved",
-                        "summary": _prefer_named_text(str(later.get("summary") or "")),
-                        "evidence_ref": reference,
-                    }
-                )
+            role = terminal_links.get((later.get("details") or {}).get("evidence_event_id"))
+            origin_id = cast_event.get("instance_id")
+            if role is None and isinstance(origin_id, int) and later.get("instance_id") == origin_id:
+                if later.get("from_zone") == "stack":
+                    role = {"zone_transfer:resolve": "resolved",
+                            "zone_transfer:countered": "countered"}.get(later_kind)
+            if role:
+                resolution = _drop_empty({
+                    "status": role, "name": later_name, "instance_id": later.get("instance_id"),
+                    "identity_changed": role == "resolved" and bool(later_identity and later_identity != identity),
+                    "basis": "same_spell_instance", "evidence_ref": reference,
+                    "summary": _prefer_named_text(str(later.get("summary") or "")),
+                })
                 break
+            if nearby_resolution is None and later_identity == identity and "resolve" in later_kind:
+                nearby_resolution = {
+                    "status": "unverified_match_by_name", "evidence_ref": reference,
+                    "summary": _prefer_named_text(str(later.get("summary") or "")),
+                }
 
         facts = card_facts.get(identity) or {}
         printed_cost = _cost_text(facts.get("mana_cost"))
-        cast_details = cast_event.get("details") if isinstance(cast_event.get("details"), dict) else {}
         recorded_cost = _cost_text(cast_details.get("mana_cost"))
         variable_cost = bool(
             re.search(r"(?:\{X\}|o\(?X\)?)", printed_cost or "", re.IGNORECASE)
@@ -2556,6 +2578,7 @@ def _interaction_anchors(game_detail: dict[str, Any]) -> list[dict[str, Any]]:
             + (100 if variable_cost else 0)
             + (80 if target_refs else 0)
             + (60 if effect_refs else 0)
+            + (200 if resolution and (resolution.get("identity_changed") or resolution.get("status") == "countered") else 0)
             + (30 if _seat_role(cast_event.get("actor_seat"), game_detail) == "Opponent" else 0)
         )
         anchors.append(
@@ -2575,23 +2598,20 @@ def _interaction_anchors(game_detail: dict[str, Any]) -> list[dict[str, Any]]:
                     "recorded_payment_cost": recorded_cost,
                     "variable_cost": variable_cost or None,
                     "payment_status": "recorded" if recorded_cost else "not_recorded_for_this_cast",
-                    "target_status": (
-                        "recorded_for_this_spell"
-                        if target_refs
-                        else "no_target_selection_attributed_to_this_spell"
-                    ),
+                    "recorded_targets": chain.get("targets"),
+                    "target_status": "same_name_candidate_events" if target_refs else "no_same_name_target_events",
                     "target_refs": target_refs,
                     "response_casts": responses,
-                    "resolution": resolution or {"status": "not_recorded_in_scan_window"},
+                    "resolution": resolution or nearby_resolution or {"status": "not_recorded_in_scan_window"},
                     "effect_status": (
-                        "recorded_effect_events"
+                        "same_name_candidate_events"
                         if effect_refs
-                        else "no_separate_effect_event_attributed_to_this_spell"
+                        else "no_same_name_effect_events"
                     ),
                     "effect_refs": effect_refs,
                     "interpretation_rule": (
-                        "Do not infer that a response changed this spell, or infer X/targets/effects, unless the "
-                        "corresponding recorded fields and evidence refs support that claim."
+                        "Response casts and same-name candidate events are lookup clues. Use exact instance or "
+                        "raw causal links to attribute targets, effects, or a change caused by a response."
                     ),
                     "_selection_score": score,
                 }
@@ -2611,6 +2631,59 @@ def _interaction_anchors(game_detail: dict[str, Any]) -> list[dict[str, Any]]:
         {key: value for key, value in row.items() if key != "_selection_score"}
         for row in selected
     ]
+
+
+def _damage_windows(game_detail: dict[str, Any]) -> dict[str, Any]:
+    """Group damage and observed net life changes by GRE entry without implying causation."""
+    timeline_ref = f"{ARENA_REPLAY_FILENAME}#/local_game_detail/reduced_timeline"
+    windows: dict[tuple[int, Any], dict[str, Any]] = {}
+    for index, event in enumerate(game_detail.get("reduced_timeline") or []):
+        if not isinstance(event, dict):
+            continue
+        entry, turn, kind = event.get("entry_index"), event.get("turn"), event.get("kind")
+        if not isinstance(entry, int) or kind not in {"damage", "combat_damage", "life_change"}:
+            continue
+        window = windows.setdefault((entry, turn), {
+            "entry_index": entry, "turn": turn, "phase": event.get("phase"), "step": event.get("step"),
+            "damage": [], "life_changes": [],
+        })
+        summary = str(event.get("summary") or "")
+        details = event.get("details") or {}
+        record = {"event_ref": f"{timeline_ref}/{index}", "summary": summary}
+        if kind == "life_change":
+            totals = re.search(r"\((-?\d+) -> (-?\d+)\)\.$", summary)
+            window["life_changes"].append({
+                **record, "seat": event.get("actor_seat"),
+                "before": details.get("life_before", int(totals[1]) if totals else None),
+                "after": details.get("life_after", int(totals[2]) if totals else None),
+            })
+        else:
+            amount = re.search(r" dealt (\d+) damage to ", summary)
+            window["damage"].append({
+                **record, "type": details.get("damage_type") or "unknown",
+                "amount": details.get("amount", int(amount[1]) if amount else None),
+                "source_id": details.get("source_id", event.get("instance_id")),
+                "target_id": details.get("target_id"), "target_seat": details.get("target_seat_id"),
+            })
+    selected = list(windows.values())
+    omitted = max(0, len(selected) - MAX_DAMAGE_WINDOWS)
+    if omitted:
+        selected = selected[:6] + selected[-(MAX_DAMAGE_WINDOWS - 6):]
+    if selected:
+        snapshots = _indexed_snapshots(game_detail)
+        entries = [row["entry_index"] for _, row in snapshots]
+        for window in selected:
+            before = bisect_left(entries, window["entry_index"])
+            after = bisect_right(entries, window["entry_index"])
+            if before and snapshots[before - 1][1].get("turn") == window["turn"]:
+                window["prior_snapshot_ref"] = (
+                    f"{ARENA_REPLAY_FILENAME}#/local_game_detail/snapshots/{snapshots[before - 1][0]}"
+                )
+            if after > before and snapshots[after - 1][1].get("turn") == window["turn"]:
+                window["same_entry_snapshot_ref"] = (
+                    f"{ARENA_REPLAY_FILENAME}#/local_game_detail/snapshots/{snapshots[after - 1][0]}"
+                )
+    return {"windows": selected, "omitted_window_count": omitted, "full_evidence_ref": timeline_ref}
 
 
 def _terminal_state_anchor(game_detail: dict[str, Any]) -> dict[str, Any] | None:
@@ -2647,123 +2720,87 @@ def _verification_guardrails() -> dict[str, Any]:
     """Compact checks for failure modes that remain easy to overstate in prose."""
     return {
         "knowledge": (
-            "Treat knowledge_timeline as the earliest recorded public observation. A reveal, public exile, "
-            "discard, or battlefield appearance can make a card known before it is cast."
+            "knowledge_timeline 记录最早公开可见的时刻。展示、公开放逐、弃牌或进场都可能早于施放。"
         ),
         "combat": (
-            "Verify attacker eligibility against the recorded attack options. A creature created this turn "
-            "cannot attack unless haste or exact eligibility evidence says otherwise."
+            "根据日志记录的攻击选项核对攻击资格。本回合派出的生物需要敏捷或明确的攻击资格证据才能攻击。"
         ),
         "arithmetic": (
-            "Before claiming available mana, cards seen, or lethal damage, count the relevant recorded snapshot and action "
-            "evidence explicitly; do not rely on prose summaries alone."
+            "判断可用法术力、已见牌或斩杀时，逐一计算场面快照和行动记录中的证据。"
         ),
         "availability_is_not_legality": (
-            "An available_actions or option label is parser evidence, not proof the action was legally payable. "
-            "Before recommending it, verify printed/recorded cost, colored mana, every cost reduction/condition, "
-            "timing, targets, and the recorded board. If those conflict, report the conflict and do not call it legal."
+            "available_actions 和选项标签反映解析记录。推荐打法前，核对牌面和日志中的费用、有色法术力、费用减免及条件、时机、目标和场面。证据冲突时说明冲突，并将合法性标为待核实。"
         ),
         "interaction": (
-            "A response cast does not prove it targeted, countered, protected against, or otherwise changed the "
-            "preceding spell. Use interaction_anchors and claim only the recorded target, resolution, and effect."
+            "用 interaction_anchors 核对响应的目标、结算和效果。施放响应本身只证明有响应。"
         ),
         "same_name_instances": (
-            "Two cards with the same name are not automatically the same physical instance. Before claiming that a "
-            "revealed, exiled, cast, or resolved card is the earlier copy, trace stable instance/zone evidence."
+            "追踪实例 ID 和区域变动，核实展示、放逐、施放或结算的牌是否是此前看到的同一张。"
         ),
         "null_and_omitted_state": (
-            "A null or omitted state is unknown, not false. In particular, is_tapped:false proves untapped; "
-            "is_tapped:null or a missing tap field does not. Use only explicitly usable sources in guaranteed mana "
-            "totals and label any additional source as uncertain."
+            "把 null 或缺省状态视为未知。仅将明确记为可用的来源计入保证可用的法术力，is_tapped:false 明确表示未横置，其余来源标为不确定。"
         ),
         "stack_state": (
-            "No legal target for a spell does not prove the stack is empty. Before claiming an empty stack or no "
-            "response window, inspect the relevant snapshot stack plus nearby cast, trigger, resolve, and target events; "
-            "a triggered ability can remain on the stack without a spell card there."
+            "判断堆叠为空或没有响应窗口前，查阅场面快照的堆叠及附近的施放、触发、结算和选目标事件。堆叠可以仅含触发式异能。"
         ),
         "trigger_source_independence": (
-            "Once a triggered ability is recorded on the stack, destroying, bouncing, or otherwise removing its "
-            "source does not remove that ability. Preserve the recorded order of source removal and later trigger "
-            "resolution; do not describe the effect as occurring before the source left unless events prove it."
+            "触发式异能上堆叠后，即使其来源被消灭、回手或移出，异能仍在堆叠上。按记录保留来源离场与触发结算的顺序。"
         ),
         "rules_text_timing_and_targets": (
-            "Read the recorded rules text literally before claiming target restrictions or trigger timing. Distinguish "
-            "'when you cast', 'enters if cast', and static text; never add 'you control' to a target clause unless it "
-            "is recorded. Count stacked ward, Aura, and continuous modifiers separately."
+            "判断目标限制或触发时机前，逐字核对规则原文，区分 when you cast、enters if cast 和静止式异能。目标条件中的 you control 必须有原文依据。分别计算叠加的守护、灵气和持续修正。"
         ),
         "counterfactual": {
             "required_checks": [
-                "Starting life totals and already-scheduled noncombat damage.",
-                "Mana/cards spent and resources remaining after the proposed action.",
-                "Every visible mana-producing permanent or ability, not just lands; count all copies and whether each "
-                "remains usable after replaying or recasting the first spell.",
-                "Every remaining attacker, blocker, trigger, and other visible damage source.",
-                "Resulting life total and board state, not merely the threat the action answered.",
-                "For bounce/delay lines, the opponent's untapped mana and ability to replay the bounced card before "
-                "the recorded follow-up.",
-                "Every card/copy consumed by the alternative carried forward through later known interaction windows.",
-                "Every characteristic or condition changed by the alternative (land count, zone count, counters, "
-                "Auras, power/toughness, cost reduction, survival), propagated through later actions.",
+                "起始生命值和即将造成的非战斗伤害。",
+                "拟议行动消耗的法术力与卡牌，以及剩余资源。",
+                "所有可见的法术力来源，包括非地永久物和异能。逐个核实打出或重施第一个咒语后的可用性。",
+                "所有剩余的攻击者、阻挡者、触发式异能及其他可见伤害来源。",
+                "行动后的完整生命值和场面。",
+                "对于回手或拖延，检查对手未横置的法术力，以及能否在日志记录的后续行动前重打该牌。",
+                "把替代打法消耗的每张牌计入后续已知互动窗口。",
+                "把替代打法引发的变化带入后续行动，包括地、区域、指示物与灵气的数量，以及力量、防御力、减费和存活情况。",
             ],
             "rejection_rule": (
-                "If another visible threat or scheduled damage still makes the line lose, do not call it an out, "
-                "stabilization, best chance to survive, or the main missed decision."
+                "若其他可见威胁或即将造成的伤害仍会导致落败，说明该打法无法改变结果。"
             ),
         },
         "outs": (
-            "Do not say 'any creature', 'any answer', or give an out probability until every named qualifying card "
-            "has been checked against mana, targets, rules text, remaining copies by zone, and library size. State "
-            "the exclusions; if the complete count is unavailable, do not give a numeric probability."
+            "逐张核对潜在翻盘牌的法术力、目标、规则文字、各区域中的剩余数量及牌库大小，并说明排除项。只有完整计数才支持数字概率或任何生物、任何解牌之类的判断。"
         ),
         "trigger_math": (
-            "For a hypothetical cast or attack, apply prowess and every other whenever-you-cast, enters, counter, "
-            "Aura/static, double-strike, lifelink, flying/reach, ward, and similar modifier from card_rules_index; "
-            "mechanic_watchlist is only the compact alert layer."
+            "模拟施放或攻击时，按 card_rules_index 计算灵技、施放触发、进场触发、指示物、灵气和静止式修正，以及连击、系命、飞行、延势、守护等效果。mechanic_watchlist 提供核对线索。"
         ),
         "cost_choices": (
-            "For discard, sacrifice, bargain, gift, or other optional/additional costs, verify the recorded legal option "
-            "and pay the minimum resources that option requires; do not add an extra discarded or sacrificed card."
+            "遇到弃牌、牺牲、协商、馈赠等可选或额外费用时，核对日志里的合法选项，只支付所选选项要求的资源。"
         ),
         "choice_branch_effects": (
-            "When comparing modal, explore, top-or-graveyard, or other branching choices, separate effects that "
-            "happen before the branch from effects caused by the selected branch. Do not claim a different choice "
-            "removes a shared counter/draw/trigger unless the exact recorded rules text says so."
+            "比较模式、勘察、牌库顶或坟场等分支时，区分分支前的共同效果和所选分支独有的效果。依据规则原文判断其他选择能否改变共同的指示物、抓牌或触发。"
         ),
         "response_sequence_exhaustion": (
-            "Before claiming no different response could work, enumerate the legal orderings of every recorded "
-            "available response, including using one spell first and preserving another for the next stack object. "
-            "Carry mana, targets, protection, and resolution order through each sequence."
+            "在认为所有响应都无效之前，列出已记录响应的合法顺序，包括先用一个咒语并留下另一个处理堆叠上的下个对象。每条路线都要核算法术力、目标、保护效果与结算顺序。"
         ),
         "combat_lethal_sweep": (
-            "Before naming any later turn as the main or highest-leverage mistake, inspect every earlier combat turn. "
-            "At the last legal priority before damage, enumerate every distinct available copy in hand/zone—not just "
-            "one card name—then recompute unblocked power plus all pumps, Auras, prowess/triggers, first/double strike, "
-            "and life-total changes. Explicitly rule out earlier lethal with the maximum legal ceiling."
+            "把某个后期回合列为主要失误之前，逐一查看更早的战斗回合。在伤害前最后一个合法优先权窗口检查手牌或其他区域的每个可用实例，重新计算未被阻挡的力量、强化、灵气、灵技和其他触发、先攻、连击及生命变化。按合法伤害上限明确排除更早的斩杀。"
         ),
         "preflight_self_audit": [
-            "Search the draft for lethal, out, stabilize, survive, best, main mistake, any, probability, and would not matter.",
-            "For each hit, fill every coach_claim_contract requirement using exact evidence.",
-            "Recompute combat power, damage, life gain/loss, mana, targets, and remaining threats from scratch.",
-            "For every claimed main/highest-leverage pivot, rule out earlier lethal and carry alternative resource "
-            "spending through later known turns.",
-            "For bounce or tempo recommendations, test whether visible opponent mana can replay the permanent and "
-            "still execute the recorded follow-up; include nonland mana sources and all visible copies.",
-            "When an alternative changes land/zone/counter/Aura counts, recompute continuous power/toughness, costs, "
-            "survival, and every later dependent action.",
-            "For cost-choice recommendations, confirm no extra card/permanent is paid beyond the chosen legal option.",
-            "Treat available_actions/options as unverified until exact mana, conditions, timing, and targets prove legality.",
-            "For opening-hand claims, reconcile every state in claim_anchors.opening_hand_sequence.",
-            "For same-name cards, trigger timing, target restrictions, and stacked wards/modifiers, verify exact "
-            "instance/zone evidence and recorded rules text.",
-            "Treat null/omitted state as unknown; count a mana source as guaranteed untapped only when explicitly recorded.",
-            "Do not infer an empty stack from target legality; verify snapshot stack and nearby trigger/resolve events.",
-            "For every target, cost, and resolution-order statement, require an exact interaction/stack evidence ref; "
-            "delete the statement if the target or ordering is merely nearby rather than attributed.",
-            "If a source leaves after triggering, keep its ability on the stack and preserve the recorded resolution order.",
-            "For choice branches, separate shared pre-branch effects from branch-specific effects using exact rules text.",
-            "Before dismissing all response lines, enumerate legal orderings of every recorded available response.",
-            "Check terminal_state combat fields before saying attackers or blockers were not declared.",
-            "Silently revise, narrow, or delete every claim that fails any check before returning the answer.",
+            "检查草稿中关于斩杀、翻盘牌、稳住局面、存活、最佳打法、主要失误、任何牌、概率及替代打法无影响的判断。",
+            "逐条用具体证据满足 coach_claim_contract 的要求。",
+            "重新计算战斗力量、伤害、生命增减、法术力、目标和剩余威胁。",
+            "判断主要转折点前，排除更早的斩杀，并将替代选择消耗的资源计入后续已知回合。",
+            "推荐回手或节奏打法前，核实对手能否用可见法术力重打该牌并执行后续行动，计入所有可见的非地法术力来源。",
+            "替代选择改变地、区域、指示物或灵气数量时，重新计算持续性的力量和防御力、费用、存活状态及所有依赖这些状态的后续行动。",
+            "推荐额外费用选项时，确认只支付该选项要求的卡牌或永久物。",
+            "依据实际法术力、条件、时机和目标核实 available_actions 或选项的合法性。",
+            "分析起手牌时，核对 claim_anchors.opening_hand_sequence 中的每个状态。",
+            "分析同名牌、触发时机、目标限制及叠加的守护和修正时，核对具体实例、区域和规则文字。",
+            "将空值和缺省值标为未知，只有明确记录为未横置的法术力来源才能计入确定可用的总量。",
+            "根据快照的堆叠状态和附近的触发与结算记录判断堆叠是否为空。",
+            "关于目标、费用和结算顺序的判断必须有具体互动或堆叠证据。只有邻近记录时删除该判断。",
+            "异能触发后即使来源离场，异能仍在堆叠上。保持日志记录的结算顺序。",
+            "按规则原文区分各分支共享的前置效果与分支特有的效果。",
+            "排除所有响应前，列出已记录响应的合法顺序。",
+            "判断是否宣告攻击者或阻挡者前，核对 terminal_state 的战斗字段。",
+            "输出前自行修订、收窄或删除任何未通过核对的判断。",
         ],
     }
 
@@ -2949,7 +2986,7 @@ def _compact_decision_package(
     payment = package.get("payment")
     details = event_details if isinstance(event_details, dict) else {}
     mana_cost = details.get("mana_cost") if isinstance(details.get("mana_cost"), dict) else {}
-    payment_cost = mana_cost.get("text") if isinstance(mana_cost.get("text"), str) else None
+    payment_cost = _cost_text(mana_cost)
     # Keep payment compact: flag only (never expand mana graphs into START-HERE).
     if isinstance(payment, dict):
         payment = {
@@ -3329,6 +3366,14 @@ def _select_records_across_turns(
     return sorted(cleaned, key=lambda item: int(item.get("timeline_index") or -1))
 
 
+def _indexed_snapshots(game_detail: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    return sorted(
+        ((index, row) for index, row in enumerate(game_detail.get("snapshots") or [])
+         if isinstance(row, dict) and isinstance(row.get("entry_index"), int)),
+        key=lambda item: item[1]["entry_index"],
+    )
+
+
 def _decision_windows_with_coverage(
     game_detail: dict[str, Any],
     limit: int = MAX_DECISION_WINDOWS,
@@ -3336,6 +3381,8 @@ def _decision_windows_with_coverage(
     """Select high-signal decision evidence across the full game, not the first N prompts."""
     candidates: list[dict[str, Any]] = []
     timeline = [event for event in game_detail.get("reduced_timeline") or []]
+    snapshots = _indexed_snapshots(game_detail)
+    snapshot_entries = [row["entry_index"] for _, row in snapshots]
     attack_declarations: dict[Any, int] = {}
     block_declarations: dict[Any, int] = {}
     for timeline_index, event in enumerate(timeline):
@@ -3365,13 +3412,24 @@ def _decision_windows_with_coverage(
         package = details.get("decision_package") if isinstance(details.get("decision_package"), dict) else None
         summary = str(event.get("summary") or "")
         kind = str(event.get("kind") or "")
-        nearest_snapshot = _nearest_snapshot_index(game_detail, event.get("entry_index"))
+        entry = event.get("entry_index")
+        # Snapshots recorded in the same entry may already reflect the decision.
+        before = bisect_left(snapshot_entries, entry) if isinstance(entry, int) else 0
+        nearest = bisect_right(snapshot_entries, entry) if isinstance(entry, int) else 0
+        nearest_snapshot = snapshots[nearest - 1][1].get("index") if nearest else None
+        before_index = None
+        if before and snapshots[before - 1][1].get("turn") == event.get("turn"):
+            before_index = snapshots[before - 1][0]
         evidence_refs = [
             f"{ARENA_REPLAY_FILENAME}#/local_game_detail/reduced_timeline/{timeline_index}"
         ]
         if nearest_snapshot is not None:
             evidence_refs.append(
                 f"{ARENA_REPLAY_FILENAME}#/local_game_detail/snapshots/{nearest_snapshot}"
+            )
+        if before_index is not None and before_index != nearest_snapshot:
+            evidence_refs.append(
+                f"{ARENA_REPLAY_FILENAME}#/local_game_detail/snapshots/{before_index}"
             )
         prior_commitments = []
         attack_index = attack_declarations.get(event.get("turn"))
@@ -3401,6 +3459,7 @@ def _decision_windows_with_coverage(
             "card_name": _prefer_card_name(event.get("card_name")),
             "summary": _prefer_named_text(summary),
             "nearest_snapshot_index": nearest_snapshot,
+            "before_snapshot_index": before_index,
             "evidence_refs": evidence_refs,
             "decision_timing": _drop_empty(
                 {
@@ -3835,9 +3894,9 @@ def _compact_action_list_item(item: dict[str, Any]) -> dict[str, Any]:
     }
     if item.get("payment_evidence") or item.get("autoTapSolution") or item.get("manaPaymentOptions"):
         compact["payment"] = {"present": True}
-    mana_cost = item.get("mana_cost")
-    if isinstance(mana_cost, dict) and mana_cost.get("text"):
-        compact["mana_cost_text"] = str(mana_cost.get("text"))[:32]
+    mana_cost = _cost_text(item.get("mana_cost"))
+    if mana_cost:
+        compact["mana_cost_text"] = mana_cost[:32]
     return {key: value for key, value in compact.items() if value not in (None, "", [], {})}
 
 
@@ -4032,20 +4091,6 @@ def _clean_card_name(value: Any) -> str | None:
     ):
         return None
     return name
-
-
-def _nearest_snapshot_index(game_detail: dict[str, Any], entry_index: Any) -> int | None:
-    if not isinstance(entry_index, int):
-        return None
-    selected = None
-    for snapshot in game_detail.get("snapshots") or []:
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("entry_index"), int):
-            continue
-        if snapshot["entry_index"] <= entry_index:
-            selected = snapshot.get("index")
-        else:
-            break
-    return selected
 
 
 def _turn_sort_key(value: str) -> tuple[int, int]:

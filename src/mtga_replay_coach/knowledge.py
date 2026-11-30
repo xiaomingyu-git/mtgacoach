@@ -95,7 +95,7 @@ def refresh_default_meta_snapshot(
     if not decklists:
         raise KnowledgeError(
             _meta_parse_error_message(
-                "Meta source did not contain any recognizable decklists.",
+                "环境数据源中没有可识别的牌表。",
                 summary.get("parse_diagnostics"),
             )
         )
@@ -111,7 +111,7 @@ def refresh_default_meta_snapshot(
     quality = meta_snapshot_quality(snapshot)
     if not quality.get("usable"):
         errors = "; ".join(str(error) for error in quality.get("errors") or [])
-        raise KnowledgeError(f"Downloaded Untapped meta snapshot was not usable. {errors}")
+        raise KnowledgeError(f"下载的 Untapped 环境快照不可用。{errors}")
     return snapshot
 
 def fetch_untapped_standard_bo1_meta(
@@ -122,7 +122,7 @@ def fetch_untapped_standard_bo1_meta(
     fetch = fetch_text
     periods = _fetch_json_url(fetch, f"{UNTAPPED_API_BASE}/meta-periods/active")
     if not isinstance(periods, list):
-        raise KnowledgeError("Untapped meta periods response was not a list.")
+        raise KnowledgeError("Untapped 返回的环境周期数据应为列表。")
     period = _select_untapped_standard_bo1_period(periods)
     rank_scope_used = UNTAPPED_PUBLIC_RANK_SCOPE
     query = urlencode(
@@ -144,7 +144,7 @@ def fetch_untapped_standard_bo1_meta(
     tags = _fetch_json_url(fetch, f"{UNTAPPED_API_BASE}/tags")
     title_cards = _fetch_untapped_title_card_map(fetch)
     if not isinstance(archetype_rows, list) or not isinstance(deck_rows, list):
-        raise KnowledgeError("Untapped analytics response did not contain deck and archetype lists.")
+        raise KnowledgeError("Untapped 统计数据中缺少牌表和套牌类型列表。")
     tag_map = _untapped_tag_map(tags)
     archetypes = _normalize_untapped_archetypes(
         archetype_rows,
@@ -493,18 +493,18 @@ def _fetch_json_url(fetch: FetchText | None, url: str) -> Any:
         except KnowledgeError:
             raise
         except Exception as exc:
-            raise KnowledgeError(f"Could not download Untapped meta data from {url}: {exc}") from exc
+            raise KnowledgeError(f"无法下载 Untapped 环境数据，来源：{url}: {exc}") from exc
     else:
         try:
             text = fetch(url)
         except KnowledgeError:
             raise
         except Exception as exc:
-            raise KnowledgeError(f"Could not download Untapped meta data from {url}: {exc}") from exc
+            raise KnowledgeError(f"无法下载 Untapped 环境数据，来源：{url}: {exc}") from exc
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
-        raise KnowledgeError(f"Untapped meta data from {url} was not valid JSON.") from exc
+        raise KnowledgeError(f"来自 {url} 的 Untapped 环境数据包含无效的 JSON。") from exc
 
 def _select_untapped_standard_bo1_period(periods: list[Any]) -> dict[str, Any]:
     candidates = [
@@ -515,7 +515,7 @@ def _select_untapped_standard_bo1_period(periods: list[Any]) -> dict[str, Any]:
         and isinstance(period.get("id"), int)
     ]
     if not candidates:
-        raise KnowledgeError("Untapped did not return a Standard BO1 Ladder meta period.")
+        raise KnowledgeError("Untapped 未返回标准排位 BO1 的环境周期。")
     active = [period for period in candidates if period.get("end_ts") in (None, "")]
     pool = active or candidates
     return sorted(pool, key=lambda period: str(period.get("start_ts") or ""), reverse=True)[0]
@@ -979,7 +979,7 @@ def _float_from_any(value: Any) -> float | None:
 def _decode_mtga_deckstring_title_ids(deckstring: str) -> dict[str, list[int]]:
     reader = _DeckstringReader(deckstring)
     if reader.next_byte() != 0:
-        raise KnowledgeError("Untapped deckstring had an invalid header.")
+        raise KnowledgeError("Untapped 牌表编码的头部无效。")
     version = reader.next_varint()
     if version == 4:
         mechanics = _read_deckstring_mechanics(reader)
@@ -1023,7 +1023,7 @@ def _decode_mtga_deckstring_title_ids(deckstring: str) -> dict[str, list[int]]:
             "commanders": commanders,
             "companions": [],
         }
-    raise KnowledgeError(f"Unsupported Untapped deckstring version {version}.")
+    raise KnowledgeError(f"不支持的 Untapped 牌表编码版本 {version}。")
 
 class _DeckstringReader:
     def __init__(self, deckstring: str) -> None:
@@ -1034,12 +1034,12 @@ class _DeckstringReader:
         try:
             self.buffer = base64.b64decode(normalized)
         except Exception as exc:
-            raise KnowledgeError("Untapped deckstring was not valid base64.") from exc
+            raise KnowledgeError("Untapped 牌表编码包含无效的 Base64。") from exc
         self.index = 0
 
     def next_byte(self) -> int:
         if self.index >= len(self.buffer):
-            raise KnowledgeError("Unexpected end of Untapped deckstring.")
+            raise KnowledgeError("Untapped 牌表编码提前结束。")
         value = self.buffer[self.index]
         self.index += 1
         return value
@@ -1051,7 +1051,7 @@ class _DeckstringReader:
         value = 0
         while True:
             if self.index >= len(self.buffer):
-                raise KnowledgeError("Unexpected end of Untapped deckstring varint.")
+                raise KnowledgeError("Untapped 牌表编码的变长整数提前结束。")
             byte = self.buffer[self.index]
             self.index += 1
             value |= (byte & 0x7F) << shift
@@ -1059,7 +1059,7 @@ class _DeckstringReader:
                 return value
             shift += 7
             if shift > 63:
-                raise KnowledgeError("Untapped deckstring varint was too large.")
+                raise KnowledgeError("Untapped 牌表编码的变长整数超出范围。")
 
 def _read_deckstring_mechanics(reader: _DeckstringReader) -> dict[int, list[int]]:
     result: dict[int, list[int]] = {}
@@ -1345,7 +1345,7 @@ def fetch_url_text(url: str, timeout: int = 30) -> str:
             return text
     converted = _html_to_text(text)
     if not converted.strip():
-        raise KnowledgeError("Downloaded content was empty after HTML conversion.")
+        raise KnowledgeError("下载的内容在 HTML 转换后为空。")
     return converted
 
 def _fetch_url_bytes(url: str, timeout: int = 30) -> bytes:
@@ -1360,7 +1360,7 @@ def _fetch_url_bytes(url: str, timeout: int = 30) -> bytes:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.URLError as exc:
-        raise KnowledgeError(f"Could not download URL: {exc}") from exc
+        raise KnowledgeError(f"无法下载链接：{exc}") from exc
 
 def _json_object_or_none(text: str) -> dict[str, Any] | None:
     try:

@@ -1107,6 +1107,7 @@ class ReducedTimelineBuilder:
                     actor_seat=seat,
                     summary=f"{self._seat_label(seat)} {direction} {abs(delta)} life ({previous} -> {life_total}).",
                     confidence="high",
+                    details={"life_before": previous, "life_after": life_total},
                     raw=player,
                 )
             )
@@ -1281,7 +1282,8 @@ class ReducedTimelineBuilder:
         if not target_ids or not damage_amounts:
             return
         card_record = self._card_record(source)
-        kind = "combat_damage" if self._in_combat_context() else "damage"
+        damage_type = arena_damage_type(details)
+        kind = "combat_damage" if damage_type == "combat" else "damage"
         for target, amount in zip(target_ids, damage_amounts):
             target_label = (
                 self._seat_label(target)
@@ -1305,6 +1307,13 @@ class ReducedTimelineBuilder:
                     scryfall_id=card_record.scryfall_id if card_record else None,
                     instance_id=source.instance_id if source else None,
                     confidence="medium",
+                    details={
+                        "damage_type": damage_type,
+                        "amount": amount,
+                        "source_id": self._resolve_instance_id(annotation.get("affectorId")),
+                        "target_id": target,
+                        "target_seat_id": target if target in {1, 2} else None,
+                    },
                     raw={
                         **annotation,
                         "replayCoachTargetId": target,
@@ -2225,13 +2234,6 @@ class ReducedTimelineBuilder:
             return card_record.name
         return _card_id_label(card.card_id)
 
-    def _in_combat_context(self) -> bool:
-        phase = (self.current_phase or "").lower()
-        if phase:
-            return "combat" in phase
-        step = (self.current_step or "").lower()
-        return "combat" in step or "damage" in step
-
     def _card_record(self, card: CardObject | None) -> CardRecord | None:
         if card is None or self.card_catalog is None:
             return None
@@ -2425,18 +2427,12 @@ def _mana_cost_payload(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, list) or not value:
         return None
     items = []
-    text_parts = []
     for item in value:
         if not isinstance(item, dict):
             continue
         colors = item.get("color")
         color_labels = [_mana_color_label(color) for color in colors] if isinstance(colors, list) else []
         count = item.get("count")
-        if isinstance(count, int):
-            if color_labels == ["Generic"]:
-                text_parts.append(f"{{{count}}}")
-            elif color_labels:
-                text_parts.extend(f"{{{_mana_symbol(color)}}}" for color in color_labels for _ in range(max(1, count)))
         items.append(
             {
                 "colors": color_labels,
@@ -2448,12 +2444,32 @@ def _mana_cost_payload(value: Any) -> dict[str, Any] | None:
     if not items:
         return None
     return {
-        "text": "".join(text_parts) or None,
+        "text": mana_cost_display(items),
         "items": [
             {key: value for key, value in item.items() if value not in (None, [], {})}
             for item in items
         ],
     }
+
+
+def mana_cost_display(items: list[dict[str, Any]]) -> str | None:
+    """Each GRE cost item lists alternatives for one symbol, repeated by count."""
+    text_parts = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        colors = item.get("colors")
+        count = item.get("count")
+        if not isinstance(colors, list) or not all(isinstance(color, str) for color in colors):
+            continue
+        if not isinstance(count, int) or not colors:
+            continue
+        if colors == ["Generic"]:
+            text_parts.append(f"{{{count}}}")
+        else:
+            symbol = "/".join(_mana_symbol(color) for color in colors)
+            text_parts.append(f"{{{symbol}}}" * max(1, count))
+    return "".join(text_parts) or None
 
 
 def _mana_color_label(value: Any) -> str:
@@ -2659,6 +2675,12 @@ def _damage_amounts(value: Any, target_count: int) -> list[int]:
     if target_count > 1 and len(amounts) == 1:
         return amounts * target_count
     return amounts
+
+
+def arena_damage_type(details: dict[str, Any]) -> str:
+    """Read the GRE DamageDealt type, independent of the current turn step."""
+    values = set(_int_values(details.get("type")))
+    return "combat" if values == {1} else "noncombat" if values == {2} else "unknown"
 
 
 def _has_empty_list_key(value: Any, keys: set[str]) -> bool:

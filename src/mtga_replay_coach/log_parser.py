@@ -209,10 +209,12 @@ class ArenaLogParser:
         text = path.read_text(encoding="utf-8", errors="replace")
         return self.parse_text(text, path=path)
 
-    def parse_text(self, text: str, path: str | Path = "<memory>") -> ParsedLog:
+    def parse_text(
+        self, text: str, path: str | Path = "<memory>", *, match_ids: set[str] | None = None,
+    ) -> ParsedLog:
         entries = split_log_entries(text)
         detailed_logs = detect_detailed_logs(text)
-        games = GameGrouper(card_catalog=self.card_catalog).group(entries)
+        games = GameGrouper(card_catalog=self.card_catalog).group(entries, match_ids=match_ids)
         return ParsedLog(
             path=Path(path),
             entries=entries,
@@ -288,6 +290,11 @@ def _timestamp_sort_key(value: str | None) -> tuple[int, str]:
     if not value:
         return 0, ""
     text = value.strip()
+    parsed = parse_arena_timestamp(text)
+    return (1, parsed.isoformat(timespec="microseconds")) if parsed else (0, text)
+
+
+def parse_arena_timestamp(text: str) -> datetime | None:
     for timestamp_format in (
         "%m/%d/%Y %I:%M:%S.%f %p",
         "%m/%d/%Y %I:%M:%S %p",
@@ -297,11 +304,10 @@ def _timestamp_sort_key(value: str | None) -> tuple[int, str]:
         "%Y-%m-%d %H:%M",
     ):
         try:
-            parsed = datetime.strptime(text, timestamp_format)
+            return datetime.strptime(text, timestamp_format)
         except ValueError:
             continue
-        return 1, parsed.isoformat(timespec="microseconds")
-    return 0, text
+    return None
 
 
 class GameGrouper:
@@ -316,7 +322,7 @@ class GameGrouper:
         self._pending_deck_cards: list[int] | None = None
         self._pending_connection_events = 0
 
-    def group(self, entries: list[LogEntry]) -> list[GameSummary]:
+    def group(self, entries: list[LogEntry], *, match_ids: set[str] | None = None) -> list[GameSummary]:
         for entry in entries:
             payload = entry.payload
             if payload is None:
@@ -328,7 +334,8 @@ class GameGrouper:
 
         from mtga_replay_coach.fidelity import enrich_game
 
-        for game in self._games.values():
+        games = [game for match_id, game in self._games.items() if match_ids is None or match_id in match_ids]
+        for game in games:
             game.reduced_timeline = ReducedTimelineBuilder(
                 game,
                 card_catalog=self.card_catalog,
@@ -339,7 +346,7 @@ class GameGrouper:
             ).build()
             enrich_game(game)
 
-        return list(self._games.values())
+        return games
 
     def _handle_payload(self, entry: LogEntry, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -369,7 +376,8 @@ class GameGrouper:
         event = payload.get("matchGameRoomStateChangedEvent", {})
         room = event.get("gameRoomInfo", {})
         config = room.get("gameRoomConfig", {})
-        match_id = config.get("matchId")
+        final_result = room.get("finalMatchResult") or {}
+        match_id = config.get("matchId") or final_result.get("matchId")
         if not match_id:
             match_id = self._current_match_id or self._next_unknown_match_id()
         self._current_match_id = match_id
@@ -392,7 +400,6 @@ class GameGrouper:
 
         self._apply_reserved_players(game, config.get("reservedPlayers", []))
 
-        final_result = room.get("finalMatchResult", {})
         result_list = final_result.get("resultList", [])
         if result_list:
             self._apply_results(game, result_list)

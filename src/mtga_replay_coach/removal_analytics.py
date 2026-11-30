@@ -273,7 +273,7 @@ def rebuild_removal_analytics(
     meta_snapshot = store.latest_meta_snapshot("standard_bo1") if include_untapped_meta else None
     meta_status = meta_snapshot_status(meta_snapshot)
     if include_untapped_meta and meta_snapshot is None:
-        warnings.append("No stored Untapped BO1 Standard meta snapshot is available.")
+        warnings.append("暂无已保存的 Untapped 标准 BO1 环境快照。")
     if include_untapped_meta and meta_snapshot is not None:
         provenance_sources["untapped_meta"] += 1
         _extract_meta_cards(cards, meta_rows, deck_rows, classifier, run_id, meta_snapshot)

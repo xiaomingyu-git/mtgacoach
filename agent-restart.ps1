@@ -1,10 +1,10 @@
-# Replay Coach restart that SURVIVES the agent shell.
+﻿# Replay Coach restart that SURVIVES the agent shell.
 #
 # Root cause:
 # Grok/Claude/Codex run commands inside a Windows Job Object with KILL_ON_JOB_CLOSE.
 # Start-Process / cmd /c / background shells STILL inherit that job, so when the
 # agent command finishes Windows kills the server and the console flashes
-# "Replay Coach stopped."
+# "ReplayCoach 已停止。"
 #
 # Fix (no Task Scheduler): Win32_Process.Create via WMI/CIM starts a process tree
 # that is NOT assigned to the agent Job Object.
@@ -16,7 +16,7 @@ $Url = "http://127.0.0.1:8765/"
 $RuntimeUrl = $Url + "api/runtime"
 
 if (-not (Test-Path -LiteralPath $RestartCmd)) {
-    throw "Missing launcher: $RestartCmd"
+    throw "找不到启动脚本：$RestartCmd"
 }
 
 # Free port + close old Replay Coach console windows (not just the Python listener).
@@ -43,10 +43,10 @@ $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Argumen
     CurrentDirectory = $AppRoot
 }
 if (-not $created -or [int]$created.ReturnValue -ne 0) {
-    throw "Win32_Process.Create failed (ReturnValue=$($created.ReturnValue)). Command: $commandLine"
+    throw "Win32_Process.Create 失败（返回值 $($created.ReturnValue)）。命令：$commandLine"
 }
 
-Write-Host "Started detached process PID $($created.ProcessId) (WMI, outside agent Job Object)"
+Write-Host "已通过 WMI 启动独立进程（PID $($created.ProcessId)）"
 
 $last = $null
 for ($i = 1; $i -le 60; $i++) {
@@ -74,4 +74,4 @@ for ($i = 1; $i -le 60; $i++) {
     }
 }
 
-throw "Server did not stay healthy. Last error: $last. Check the Replay Coach console window."
+throw "服务未能保持正常运行。最近的错误：$last。请查看 ReplayCoach 的终端窗口。"

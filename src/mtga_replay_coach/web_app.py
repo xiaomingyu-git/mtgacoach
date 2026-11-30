@@ -12,6 +12,8 @@ import time
 import webbrowser
 import zipfile
 from collections import OrderedDict
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from socketserver import ThreadingMixIn
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,9 +21,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 from wsgiref.simple_server import WSGIServer, make_server
-from wsgiref.types import StartResponse, WSGIApplication, WSGIEnvironment
+from wsgiref.types import StartResponse, WSGIEnvironment
 
+from mtga_replay_coach.ai_coach import AICoachError, analyze_game_with_codex
 from mtga_replay_coach.archiver import archive_existing_logs, read_archived_log_text
+from mtga_replay_coach.arena_card_art import ArenaCardArt
 from mtga_replay_coach.card_catalog import (
     CardCatalog,
     CardCatalogError,
@@ -41,6 +45,8 @@ from mtga_replay_coach.knowledge import (
     refresh_default_meta_snapshot,
     save_meta_snapshot,
 )
+from mtga_replay_coach.live_import import LiveLogImport
+from mtga_replay_coach.localization import DEFAULT_LOCALE, review_for_display
 from mtga_replay_coach.log_parser import (
     ArenaLogParser,
     GameSummary,
@@ -53,17 +59,12 @@ from mtga_replay_coach.paths import (
     DEFAULT_CACHE_DIR,
     DEFAULT_CARD_DB_PATH,
     DEFAULT_DATA_DIR,
+    PACKAGE_DIR,
     app_relative_path,
     resolve_app_path,
 )
 from mtga_replay_coach.privacy import privacy_preview_payload
 from mtga_replay_coach.reporting import report_export_payload, validation_report_export_payload
-from mtga_replay_coach.removal_analytics import (
-    rebuild_removal_analytics,
-    removal_card_detail,
-    removal_coach_packet_snapshot,
-    removal_payload,
-)
 from mtga_replay_coach.serializers import (
     compact_review_payload,
     game_detail_payload,
@@ -137,7 +138,7 @@ def _remove_path(path: Path) -> None:
 def _safe_backup_member(member: str) -> str:
     normalized = member.replace("\\", "/").lstrip("/")
     if not normalized or normalized.endswith("/") or ".." in Path(normalized).parts:
-        raise AppError(f"Backup zip contains an unsafe path: {member}")
+        raise AppError(f"备份 ZIP 包含不安全的路径：{member}")
     return normalized
 
 
@@ -146,7 +147,7 @@ def _validated_backup_manifest(zip_path: Path) -> dict[str, Any]:
         with zipfile.ZipFile(zip_path, mode="r") as archive:
             bad_member = archive.testzip()
             if bad_member:
-                raise AppError(f"Backup CRC verification failed for {bad_member}.")
+                raise AppError(f"备份文件 {bad_member} 未通过 CRC 校验。")
             names: set[str] = set()
             duplicate_names: set[str] = set()
             backup_manifest_infos: list[zipfile.ZipInfo] = []
@@ -164,13 +165,13 @@ def _validated_backup_manifest(zip_path: Path) -> dict[str, Any]:
                     season_manifest_infos.append(info)
             manifest_infos = backup_manifest_infos or season_manifest_infos
             if not manifest_infos:
-                raise AppError("Backup manifest is missing.")
+                raise AppError("缺少备份清单。")
             with archive.open(manifest_infos[-1]) as source:
                 manifest = json.loads(source.read().decode("utf-8"))
     except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AppError(f"Backup zip is invalid: {exc}") from exc
+        raise AppError(f"备份 ZIP 无效：{exc}") from exc
     if not isinstance(manifest, dict):
-        raise AppError("Backup manifest is invalid.")
+        raise AppError("备份清单无效。")
     schema = str(manifest.get("schema") or "")
     if schema not in {
         "replaycoach.backup.v1",
@@ -178,18 +179,18 @@ def _validated_backup_manifest(zip_path: Path) -> dict[str, Any]:
         "replaycoach.backup.v3",
         "replaycoach.season_reset_backup.v1",
     }:
-        raise AppError(f"Unsupported backup schema: {schema or 'missing'}.")
+        raise AppError(f"不支持的备份格式：{schema or 'missing'}.")
     payload_duplicates = duplicate_names - {
         "backup-manifest.json",
         "season-reset-manifest.json",
     }
     if payload_duplicates or (schema == "replaycoach.backup.v3" and duplicate_names):
         duplicate = sorted(payload_duplicates or duplicate_names)[0]
-        raise AppError(f"Backup zip contains duplicate member {duplicate}.")
+        raise AppError(f"备份 ZIP 中有重复文件 {duplicate}。")
     if schema == "replaycoach.backup.v3":
         files = manifest.get("files")
         if not isinstance(files, list) or not files:
-            raise AppError("Backup v3 manifest does not contain file hashes.")
+            raise AppError("v3 备份清单缺少文件哈希。")
         expected = {
             _safe_backup_member(str(item.get("path") or ""))
             for item in files
@@ -203,7 +204,7 @@ def _validated_backup_manifest(zip_path: Path) -> dict[str, Any]:
             and not name.startswith("season-backups/")
         }
         if expected != payload_names:
-            raise AppError("Backup v3 contents do not match its manifest.")
+            raise AppError("v3 备份内容与清单不一致。")
     return manifest
 
 
@@ -216,7 +217,7 @@ def _validate_staged_backup_hashes(
         return
     for item in manifest.get("files") or []:
         if not isinstance(item, dict):
-            raise AppError("Backup v3 contains an invalid file manifest row.")
+            raise AppError("v3 备份清单中有无效的文件条目。")
         member = _safe_backup_member(str(item.get("path") or ""))
         if member.startswith("app-cache/"):
             relative = member[len("app-cache/") :]
@@ -224,11 +225,11 @@ def _validate_staged_backup_hashes(
         else:
             target = staged_data / member
         if not target.is_file():
-            raise AppError(f"Backup file is missing after staging: {member}")
+            raise AppError(f"备份准备阶段找不到文件：{member}")
         if target.stat().st_size != int(item.get("size_bytes") or -1):
-            raise AppError(f"Backup file size does not match its manifest: {member}")
+            raise AppError(f"备份文件大小与清单不符：{member}")
         if _sha256_file(target) != str(item.get("sha256") or ""):
-            raise AppError(f"Backup file hash does not match its manifest: {member}")
+            raise AppError(f"备份文件哈希与清单不符：{member}")
 
 
 @dataclass
@@ -269,7 +270,11 @@ class ReplayCoachApp:
         # A re-entrant lock also covers the small number of mutation handlers that
         # call another mutation handler internally.
         self._mutation_lock = threading.RLock()
+        self._ai_analysis_lock = threading.Lock()
+        self._ai_analysis_stopping = threading.Event()
         self.store = store or ReviewStore()
+        self.card_art = ArenaCardArt()
+        self.live_import = LiveLogImport(default_log_paths(), self._import_live_matches)
         self.archive_dir = self.store.path.parent / "raw-logs"
         self.export_dir = self.store.path.parent / "exports"
         self.cache_dir = (
@@ -292,20 +297,48 @@ class ReplayCoachApp:
                 self.sessions.move_to_end(import_id)
             return session
 
-    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
+    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterator[bytes] | list[bytes]:
         method = environ.get("REQUEST_METHOD", "GET").upper()
         path = environ.get("PATH_INFO", "/")
-        if method in {"POST", "PUT", "PATCH", "DELETE"} and not environ.get(
-            "replaycoach.mutation_lock_held"
+        ai_analysis = (
+            re.fullmatch(r"/api/imports/([^/]+)/games/([^/]+)/ai-analysis", path)
+            if method == "POST" else None
+        )
+        # Analysis uses a read-only evidence copy and can take several minutes.
+        if (
+            not ai_analysis
+            and method in {"POST", "PUT", "PATCH", "DELETE"}
+            and not environ.get("replaycoach.mutation_lock_held")
         ):
             environ["replaycoach.mutation_lock_held"] = True
             with self._mutation_lock:
                 return self(environ, start_response)
         try:
+            if ai_analysis:
+                content_type = environ.get("CONTENT_TYPE", "").split(";", 1)[0].lower()
+                if content_type != "application/json":
+                    raise AppError("AI 分析需要 JSON 请求。", status="415 Unsupported Media Type")
+                events = self._analyze_game(*ai_analysis.groups())
+                if "application/x-ndjson" in environ.get("HTTP_ACCEPT", ""):
+                    start_response("200 OK", [
+                        ("Content-Type", "application/x-ndjson; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                    ])
+                    return self._ai_analysis_response(events)
+                report = None
+                for event in events:
+                    if event["type"] == "done":
+                        report = event["report"]
+                if report is None:
+                    raise AppError("Codex 没有返回复盘内容，请重试。", status="502 Bad Gateway")
+                return _json_response(start_response, {"report": report})
             if method == "GET" and path == "/":
-                return _text_response(start_response, INDEX_HTML, content_type="text/html")
+                return _text_response(start_response, DEFAULT_LOCALE.render_html(INDEX_HTML), content_type="text/html")
             if method == "GET" and path in {"/classic", "/classic/", "/legacy", "/legacy/"}:
-                return _text_response(start_response, LEGACY_INDEX_HTML, content_type="text/html")
+                return _text_response(start_response, DEFAULT_LOCALE.render_html(LEGACY_INDEX_HTML), content_type="text/html")
+            if method == "GET" and path == "/assets/markdown-it.min.js":
+                script = (PACKAGE_DIR / "data" / "vendor" / "markdown-it.min.js").read_text(encoding="utf-8")
+                return _text_response(start_response, script, content_type="application/javascript")
             if method == "GET" and path == "/app.js":
                 return _text_response(start_response, APP_JS, content_type="application/javascript")
             if method == "GET" and path in {"/legacy-app.js", "/legacy/app.js"}:
@@ -325,6 +358,16 @@ class ReplayCoachApp:
                 )
             if method == "POST" and path == "/api/card-db":
                 return _json_response(start_response, self._build_default_card_db())
+            if method == "GET" and (art := re.fullmatch(r"/api/card-art/([1-9][0-9]{0,9})\.jpg", path)):
+                image = self.card_art.image(int(art[1]))
+                if image is None:
+                    raise AppError("未找到本地卡牌插画。", status="404 Not Found")
+                start_response("200 OK", [
+                    ("Content-Type", "image/jpeg"),
+                    ("Content-Length", str(len(image))),
+                    ("Cache-Control", "private, max-age=300"),
+                ])
+                return [image]
             if method == "GET" and path == "/api/log-archives":
                 return _json_response(
                     start_response,
@@ -361,6 +404,11 @@ class ReplayCoachApp:
                 return _json_response(start_response, self._manual_season_reset(_read_json(environ)))
             if method == "GET" and path == "/api/default-paths":
                 return _json_response(start_response, {"paths": _default_paths_payload()})
+            if method == "GET" and path == "/api/live-import":
+                return _json_response(start_response, {
+                    "status": self.live_import.status,
+                    "revision": self.live_import.revision,
+                })
             if method == "GET" and path == "/api/reviews":
                 return _json_response(start_response, {"reviews": self.store.list_imports()})
             if method == "GET" and path == "/api/library":
@@ -375,12 +423,6 @@ class ReplayCoachApp:
                 return _json_response(start_response, self._meta_payload())
             if method == "POST" and path == "/api/meta":
                 return _json_response(start_response, self._save_meta(_read_json(environ)))
-            if method == "GET" and path == "/api/removal":
-                return _json_response(start_response, self._removal_payload(environ))
-            if method == "POST" and path == "/api/removal/rebuild":
-                return _json_response(start_response, self._rebuild_removal(_read_json(environ)))
-            if method == "GET" and path.startswith("/api/removal/cards/"):
-                return _json_response(start_response, self._removal_card_path(path, environ))
             if method == "POST" and path == "/api/context/refresh-stale":
                 return _json_response(start_response, self._refresh_stale_context(_read_json(environ)))
             if method == "GET" and path.startswith("/api/reviews/"):
@@ -393,7 +435,7 @@ class ReplayCoachApp:
                     start_response,
                     self._read_import_path(path, environ, method, request_payload),
                 )
-            raise AppError("Route not found.", status="404 Not Found")
+            raise AppError("请求的路径不存在。", status="404 Not Found")
         except AppError as exc:
             return _json_response(
                 start_response,
@@ -403,11 +445,87 @@ class ReplayCoachApp:
         except Exception as exc:  # pragma: no cover - defensive boundary for the server.
             return _json_response(
                 start_response,
-                {"error": f"Unexpected server error: {exc}"},
+                {"error": f"服务器发生意外错误：{exc}"},
                 status="500 Internal Server Error",
             )
 
-    def _create_import(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _analyze_game(self, import_id: str, selector: str) -> Generator[dict[str, str], None, None]:
+        session = self._get_session(import_id)
+        if session is not None:
+            index = _parse_game_index(selector, session.games)
+            match_id = session.games[index].match_id
+        else:
+            stored_game = self.store.get_game(import_id, selector)
+            if stored_game is None:
+                raise AppError("未找到对局。", status="404 Not Found")
+            match_id = stored_game.match_id
+
+        report = self.store.get_game_ai_report(match_id)
+        if report is not None:
+            yield {"type": "done", "report": report}
+            return
+        if not self._ai_analysis_lock.acquire(blocking=False):
+            raise AppError("Codex 正在分析另一局，请稍后再试。", status="409 Conflict")
+        try:
+            # Another request may have saved this match before we acquired the lock.
+            report = self.store.get_game_ai_report(match_id)
+            if report is not None:
+                yield {"type": "done", "report": report}
+                return
+            yield {"type": "status", "stage": "preparing"}
+            # Use the same complete, unlocalized evidence as Coach Packet export.
+            if session is not None:
+                detail = game_detail_payload(index, session.games[index], max_pivots=8)
+            else:
+                detail = stored_game.detail
+            catalog = _load_card_catalog(None, use_default=True)
+            with closing(analyze_game_with_codex(detail, catalog, self._ai_analysis_stopping)) as events:
+                for event in events:
+                    if event["type"] != "done":
+                        yield event
+                        continue
+                    with self._mutation_lock:
+                        if session is not None and not session.persisted and self._get_session(import_id) is session:
+                            self._persist_session_import(import_id, session)
+                        saved = self.store.save_game_ai_report(match_id, event["report"])
+                    if saved is None:
+                        raise AppError("对局已移除，无法保存 AI 复盘。", status="404 Not Found")
+                    yield {"type": "done", "report": saved}
+        except AICoachError as exc:
+            raise AppError(str(exc), status=exc.status) from exc
+        finally:
+            self._ai_analysis_lock.release()
+
+    def _ai_analysis_response(self, events: Generator[dict[str, str], None, None]) -> Iterator[bytes]:
+        try:
+            for event in events:
+                yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        except AppError as exc:
+            yield (json.dumps({"type": "error", "message": exc.message}, ensure_ascii=False) + "\n").encode("utf-8")
+        except Exception:
+            yield '{"type":"error","message":"无法完成 AI 分析，请重试。"}\n'.encode("utf-8")
+        finally:
+            events.close()
+
+    def stop_ai_analysis(self) -> None:
+        self._ai_analysis_stopping.set()
+
+    def _import_live_matches(self, match_ids: set[str]) -> tuple[set[str], bool]:
+        with self._mutation_lock:
+            response = self._create_import(
+                {"include_previous_logs": True, "auto_untapped_replays": False},
+                live_match_ids=match_ids,
+            )
+        changed = response["persisted"] or any(
+            row["reprocessing"]["promoted"] for row in response["duplicate_games"]
+            if row["reason"] == "already_saved"
+        )
+        return set(response["completed_match_ids"]), changed
+
+    def _create_import(
+        self, payload: dict[str, Any], *, live_match_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        live = live_match_ids is not None
         pipeline_started = time.perf_counter()
         stages: list[dict[str, Any]] = []
         stage_started = time.perf_counter()
@@ -419,10 +537,10 @@ class ReplayCoachApp:
         if archive_id:
             archive = self.store.get_raw_log_archive(archive_id)
             if archive is None:
-                raise AppError("Archived log was not found.", status="404 Not Found")
+                raise AppError("未找到日志归档。", status="404 Not Found")
             archived_content_path = resolve_app_path(str(archive["content_path"]))
             if not _checked_exists(archived_content_path):
-                raise AppError(f"Archived log content was not found: {archived_content_path}")
+                raise AppError(f"未找到归档日志的内容：{archived_content_path}")
             paths = [archived_content_path]
             archives = [archive]
             archive_source_path = str(archive.get("source_path") or "")
@@ -433,7 +551,7 @@ class ReplayCoachApp:
             )
             archives = self._archive_path_list(
                 paths,
-                session_label="import",
+                session_label="live-import" if live else "import",
                 ingested_import_id=import_id,
             )
         stages.append(
@@ -450,13 +568,20 @@ class ReplayCoachApp:
         refresh_error = None
         if card_db_source is None and use_default_card_db:
             card_db = _default_card_db_payload()
-            if card_db["status"] != "exists":
+            if card_db["status"] != "exists" and (not live or card_db["source_modified_time_ns"] is not None):
                 try:
                     _build_default_card_db(card_db["source"])
                 except AppError as exc:
                     refresh_error = exc.message
                     use_default_card_db = card_db["status"] == "stale"
-        card_catalog = _load_card_catalog(card_db_source, use_default=use_default_card_db)
+        try:
+            card_catalog = _load_card_catalog(card_db_source, use_default=use_default_card_db)
+        except AppError as exc:
+            if not live:
+                raise
+            refresh_error = exc.message
+            card_catalog = None
+            use_default_card_db = False
         catalog_fingerprint = _catalog_source_fingerprint(
             card_db_source,
             use_default=use_default_card_db,
@@ -479,7 +604,7 @@ class ReplayCoachApp:
                     parser.parse_text(read_archived_log_text(archives[0]), path=archive_source_path or archived_content_path)
                 )
             except OSError as exc:
-                raise AppError(f"Could not read archived log {archive_id}: {exc}") from exc
+                raise AppError(f"无法读取归档日志 {archive_id}: {exc}") from exc
         else:
             for archive in archives:
                 source_path = str(archive.get("source_path") or "")
@@ -488,11 +613,12 @@ class ReplayCoachApp:
                         parser.parse_text(
                             read_archived_log_text(archive),
                             path=source_path or resolve_app_path(str(archive["content_path"])),
+                            match_ids=live_match_ids,
                         )
                     )
                 except OSError as exc:
                     raise AppError(
-                        f"Could not read log file {source_path} from its immutable capture: {exc}"
+                        f"无法从原始归档读取日志 {source_path}：{exc}"
                     ) from exc
         stages.append(
             _pipeline_stage(
@@ -502,13 +628,16 @@ class ReplayCoachApp:
                 parsed_game_count=sum(len(parsed.games) for parsed in parsed_logs),
             )
         )
+        if live:
+            for parsed in parsed_logs:
+                parsed.games = [game for game in parsed.games if any(event.kind == "result" for event in game.timeline)]
         all_games = _merged_games(parsed_logs)
         games = _filtered_games(
             all_games,
             standard_ranked_only=bool(payload.get("standard_ranked_only", True)),
             losses_only=bool(payload.get("losses_only", False)),
         )
-        season_reset = _season_reset_detection(parsed_logs) if persist_import and archive_id is None else None
+        season_reset = _season_reset_detection(parsed_logs) if persist_import and archive_id is None and not live else None
         if season_reset and season_reset.get("detected") and not bool(payload.get("confirm_season_reset")):
             return {
                 "import_id": import_id,
@@ -526,7 +655,7 @@ class ReplayCoachApp:
                     **season_reset,
                     "confirmation_required": True,
                     "confirmed": False,
-                    "message": "Seasonal reset detected. Confirm before backing up and starting a fresh season.",
+                    "message": "检测到赛季重置。确认后将备份当前数据并开始新赛季。",
                 },
             }
         if season_reset and season_reset.get("detected") and bool(payload.get("confirm_season_reset")):
@@ -608,34 +737,6 @@ class ReplayCoachApp:
         if persist_import and session.persisted:
             self.store.update_import_payload(import_id, self._session_import_payload(import_id, session))
         response = self._session_import_payload(import_id, session)
-        stage_started = time.perf_counter()
-        if persist_import and session.persisted:
-            try:
-                removal = rebuild_removal_analytics(
-                    self.store,
-                    force=False,
-                    include_untapped_meta=True,
-                    include_untapped_replays=True,
-                )
-                response["removal_rebuild"] = {
-                    "ready": bool((removal.get("cache") or {}).get("ready")),
-                    "status": (removal.get("rebuild") or {}).get("status"),
-                    "game_count": (removal.get("run") or {}).get("game_count"),
-                    "card_count": (removal.get("cache") or {}).get("card_count"),
-                    "event_count": (removal.get("cache") or {}).get("event_count"),
-                }
-            except Exception as exc:
-                response["removal_rebuild"] = {"ready": False, "error": str(exc)}
-        removal_result = response.get("removal_rebuild") or {}
-        stages.append(
-            _pipeline_stage(
-                "removal_index",
-                stage_started,
-                status="failed_optional" if removal_result.get("error") else "completed",
-                enabled=bool(persist_import and session.persisted),
-                outcome=removal_result.get("status"),
-            )
-        )
         if reset_result is not None:
             response["season_reset"] = {
                 **season_reset,
@@ -648,6 +749,8 @@ class ReplayCoachApp:
             stages,
             core_evidence_committed=bool(session.persisted),
         )
+        if live:
+            response["completed_match_ids"] = [game.match_id for game in all_games]
         return response
 
     def _archive_logs(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -728,15 +831,15 @@ class ReplayCoachApp:
     def _export_download_path(self, path: str) -> dict[str, Any]:
         parts = [part for part in path.split("/") if part]
         if len(parts) != 4 or parts[:2] != ["api", "exports"] or parts[3] != "download":
-            raise AppError("Export was not found.", status="404 Not Found")
+            raise AppError("未找到导出记录。", status="404 Not Found")
         export = self.store.get_llm_export(parts[2])
         if export is None:
-            raise AppError("Export was not found.", status="404 Not Found")
+            raise AppError("未找到导出记录。", status="404 Not Found")
         try:
             resolved = self._checked_export_path(str(export["file_path"]))
             raw = resolved.read_bytes()
         except (OSError, ValueError) as exc:
-            raise AppError(f"Export file could not be read: {exc}", status="404 Not Found") from exc
+            raise AppError(f"无法读取导出文件：{exc}", status="404 Not Found") from exc
         return {
             "export": export,
             "filename": export["filename"],
@@ -747,14 +850,14 @@ class ReplayCoachApp:
     def _export_binary_response(self, path: str, start_response: StartResponse) -> list[bytes]:
         parts = [part for part in path.split("/") if part]
         if len(parts) != 4 or parts[:2] != ["api", "exports"] or parts[3] != "file":
-            raise AppError("Export was not found.", status="404 Not Found")
+            raise AppError("未找到导出记录。", status="404 Not Found")
         export = self.store.get_llm_export(parts[2])
         if export is None:
-            raise AppError("Export was not found.", status="404 Not Found")
+            raise AppError("未找到导出记录。", status="404 Not Found")
         try:
             raw = self._checked_export_path(str(export["file_path"])).read_bytes()
         except (OSError, ValueError) as exc:
-            raise AppError(f"Export file could not be read: {exc}", status="404 Not Found") from exc
+            raise AppError(f"无法读取导出文件：{exc}", status="404 Not Found") from exc
         filename = _safe_download_filename(str(export.get("filename") or "coach-packet.zip"))
         start_response(
             "200 OK",
@@ -844,7 +947,7 @@ class ReplayCoachApp:
                 "latest_id": latest.get("id") if latest else None,
                 "backup_root": app_relative_path(self._season_backup_root()),
                 "includes": [
-                    "replay-coach.sqlite3 (reviews, games, meta, removal analytics)",
+                    "replay-coach.sqlite3 (reviews, games, meta)",
                     "raw-logs",
                     "exports",
                     "card database cache (.cache)",
@@ -929,23 +1032,23 @@ class ReplayCoachApp:
 
     def _import_season_backup(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not bool(payload.get("confirm")):
-            raise AppError("Importing a backup requires confirm=true.")
+            raise AppError("还原备份需要 confirm=true。")
         backup_id = _optional_str(payload.get("backup_id"))
         backups = self._list_season_backups()
         if not backups:
-            raise AppError("No backups are available to import.", status="404 Not Found")
+            raise AppError("暂无可还原的备份。", status="404 Not Found")
         selected = None
         if backup_id:
             selected = next((item for item in backups if item.get("id") == backup_id), None)
             if selected is None:
-                raise AppError("Backup was not found.", status="404 Not Found")
+                raise AppError("未找到备份。", status="404 Not Found")
         else:
             selected = backups[0]
         selected_id = str(selected["id"])
         backup_dir = self._season_backup_root() / selected_id
         zip_path = self._backup_zip_path(backup_dir)
         if zip_path is None:
-            raise AppError("Backup zip file was not found.", status="404 Not Found")
+            raise AppError("未找到备份 ZIP 文件。", status="404 Not Found")
 
         data_root = self.store.path.parent.resolve()
         backup_root = self._season_backup_root().resolve()
@@ -986,7 +1089,7 @@ class ReplayCoachApp:
                     if not member or member.endswith("/"):
                         continue
                     if ".." in Path(member).parts:
-                        raise AppError(f"Backup zip contains an unsafe path: {member}")
+                        raise AppError(f"备份 ZIP 包含不安全的路径：{member}")
                     if member in {"backup-manifest.json", "season-reset-manifest.json"}:
                         continue
                     if member.startswith("app-cache/"):
@@ -997,7 +1100,7 @@ class ReplayCoachApp:
                         try:
                             target.relative_to(staged_cache.resolve())
                         except ValueError as exc:
-                            raise AppError(f"Backup zip contains an unsafe cache path: {member}") from exc
+                            raise AppError(f"备份 ZIP 包含不安全的缓存路径：{member}") from exc
                         target.parent.mkdir(parents=True, exist_ok=True)
                         with archive.open(info) as source, target.open("wb") as destination:
                             shutil.copyfileobj(source, destination)
@@ -1010,7 +1113,7 @@ class ReplayCoachApp:
                     try:
                         target.relative_to(staged_data.resolve())
                     except ValueError as exc:
-                        raise AppError(f"Backup zip contains an unsafe data path: {member}") from exc
+                        raise AppError(f"备份 ZIP 包含不安全的数据路径：{member}") from exc
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info) as source, target.open("wb") as destination:
                         shutil.copyfileobj(source, destination)
@@ -1020,7 +1123,7 @@ class ReplayCoachApp:
             staged_database = staged_data / self.store.path.name
             staged_integrity = validate_database(staged_database)
             if not staged_integrity["valid"]:
-                raise AppError(f"Backup database failed integrity checks: {staged_integrity}")
+                raise AppError(f"备份数据库未通过完整性检查：{staged_integrity}")
             # Migrate only the staged copy. The live database is untouched until
             # the migrated copy has passed another complete integrity check.
             ReviewStore(staged_database)
@@ -1029,7 +1132,7 @@ class ReplayCoachApp:
                 expected_schema=SCHEMA_VERSION,
             )
             if not migrated_integrity["valid"]:
-                raise AppError(f"Migrated backup database failed integrity checks: {migrated_integrity}")
+                raise AppError(f"迁移后的备份数据库未通过完整性检查：{migrated_integrity}")
 
             with self._session_lock:
                 self.sessions.clear()
@@ -1059,9 +1162,9 @@ class ReplayCoachApp:
                 expected_schema=SCHEMA_VERSION,
             )
             if not live_integrity["valid"]:
-                raise AppError(f"Restored database failed final integrity checks: {live_integrity}")
+                raise AppError(f"还原后的数据库未通过最终完整性检查：{live_integrity}")
         except zipfile.BadZipFile as exc:
-            raise AppError(f"Backup zip is invalid: {exc}") from exc
+            raise AppError(f"备份 ZIP 无效：{exc}") from exc
         except (OSError, RuntimeError, AppError) as exc:
             for path in reversed(installed_data + installed_cache):
                 _remove_path(path)
@@ -1071,7 +1174,7 @@ class ReplayCoachApp:
                     source.replace(destination)
             if isinstance(exc, AppError):
                 raise
-            raise AppError(f"Could not import backup: {exc}") from exc
+            raise AppError(f"无法还原备份：{exc}") from exc
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
             try:
@@ -1081,7 +1184,6 @@ class ReplayCoachApp:
 
         with self._session_lock:
             self.sessions.clear()
-        removal_rebuild = self._rebuild_removal_after_meta_change()
         return {
             "imported": True,
             "backup_id": selected_id,
@@ -1090,7 +1192,6 @@ class ReplayCoachApp:
             "backup_schema": archive_manifest.get("schema"),
             "database_integrity": live_integrity,
             "pre_restore_backup": pre_restore_backup,
-            "removal_rebuild": removal_rebuild,
             "reviews": self.store.list_imports(),
             **self._season_backups_payload(),
         }
@@ -1102,12 +1203,12 @@ class ReplayCoachApp:
             deleted = [self._delete_season_backup_dir(backup_id)]
         elif clear_all:
             if not bool(payload.get("confirm")):
-                raise AppError("Clearing all backups requires confirm=true.")
+                raise AppError("清空所有备份需要 confirm=true。")
             deleted = []
             for item in self._list_season_backups():
                 deleted.append(self._delete_season_backup_dir(str(item["id"])))
         else:
-            raise AppError("Provide backup_id to delete one backup, or clear_all with confirm=true.")
+            raise AppError("请用 backup_id 指定要删除的备份，或用 clear_all 和 confirm=true 清空所有备份。")
         return {
             "deleted_backups": deleted,
             **self._season_backups_payload(),
@@ -1115,24 +1216,24 @@ class ReplayCoachApp:
 
     def _delete_season_backup_dir(self, backup_id: str) -> dict[str, Any]:
         if not backup_id or backup_id in {".", ".."} or "/" in backup_id or "\\" in backup_id:
-            raise AppError("Invalid backup id.")
+            raise AppError("备份 ID 无效。")
         backup_root = self._season_backup_root().resolve()
         target = (self._season_backup_root() / backup_id).resolve()
         try:
             target.relative_to(backup_root)
         except ValueError as exc:
-            raise AppError("Invalid backup id.") from exc
+            raise AppError("备份 ID 无效。") from exc
         if not target.is_dir() or target == backup_root:
-            raise AppError("Backup was not found.", status="404 Not Found")
+            raise AppError("未找到备份。", status="404 Not Found")
         try:
             shutil.rmtree(target)
         except OSError as exc:
-            raise AppError(f"Could not delete backup: {exc}") from exc
+            raise AppError(f"无法删除备份：{exc}") from exc
         return {"id": backup_id, "directory": app_relative_path(target)}
 
     def _manual_season_reset(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not bool(payload.get("confirm")):
-            raise AppError("Manual seasonal reset requires confirm=true.")
+            raise AppError("手动重置赛季需要 confirm=true。")
         detection = _manual_season_reset_detection()
         reset_result = self._confirm_season_reset(detection)
         response = {
@@ -1203,7 +1304,7 @@ class ReplayCoachApp:
         deck_count = len(snapshot.get("decklists") or [])
         return {
             "status": "refreshed",
-            "message": f"Downloaded BO1 Standard meta snapshot with {deck_count} decklist(s).",
+            "message": f"已下载标准 BO1 环境快照，包含 {deck_count} 份牌表。",
             "meta": {
                 "snapshot": snapshot,
                 "status": meta_snapshot_status(snapshot),
@@ -1227,7 +1328,7 @@ class ReplayCoachApp:
         try:
             backup_dir.mkdir(parents=True, exist_ok=False)
         except OSError as exc:
-            raise AppError(f"Could not create seasonal reset backup directory: {exc}") from exc
+            raise AppError(f"无法创建赛季重置备份目录：{exc}") from exc
 
         manifest = {
             "schema": "replaycoach.backup.v3",
@@ -1323,7 +1424,7 @@ class ReplayCoachApp:
             with zipfile.ZipFile(partial_zip_path, mode="r") as archive:
                 bad_member = archive.testzip()
                 if bad_member:
-                    raise AppError(f"Backup verification failed for {bad_member}.")
+                    raise AppError(f"备份文件 {bad_member} 未通过校验。")
                 for item in manifest_files:
                     digest = hashlib.sha256()
                     size_bytes = 0
@@ -1332,7 +1433,7 @@ class ReplayCoachApp:
                             digest.update(chunk)
                             size_bytes += len(chunk)
                     if size_bytes != item["size_bytes"] or digest.hexdigest() != item["sha256"]:
-                        raise AppError(f"Backup hash verification failed for {item['path']}.")
+                        raise AppError(f"备份文件 {item['path']} 未通过哈希校验。")
             partial_zip_path.replace(zip_path)
             manifest["zip_sha256"] = _sha256_file(zip_path)
             manifest_path = backup_dir / "manifest.json"
@@ -1346,7 +1447,7 @@ class ReplayCoachApp:
             shutil.rmtree(backup_dir, ignore_errors=True)
             if isinstance(exc, AppError):
                 raise
-            raise AppError(f"Could not create backup: {exc}") from exc
+            raise AppError(f"无法创建备份：{exc}") from exc
 
         return {
             "id": backup_dir.name,
@@ -1379,7 +1480,7 @@ class ReplayCoachApp:
                 ingested_import_id=ingested_import_id,
             )
         except OSError as exc:
-            raise AppError(f"Could not archive log file: {exc}") from exc
+            raise AppError(f"无法归档日志文件：{exc}") from exc
         archives = [self._dedupe_raw_archive_content(archive) for archive in archives]
         saved_archives = [self.store.save_raw_log_archive(archive) for archive in archives]
         return saved_archives
@@ -1429,7 +1530,7 @@ class ReplayCoachApp:
         try:
             raw = base64.b64decode(str(bundle.get("zip_base64") or ""), validate=True)
         except (ValueError, TypeError) as exc:
-            raise AppError(f"Could not store coach packet export: {exc}") from exc
+            raise AppError(f"无法保存 AI 复盘包：{exc}") from exc
         digest = hashlib.sha256(raw).hexdigest()
         content_id = str(bundle.get("content_id") or "")
         existing = self.store.get_llm_export_by_content_id(content_id) if content_id else None
@@ -1476,7 +1577,7 @@ class ReplayCoachApp:
             )
         except OSError as exc:
             partial_path.unlink(missing_ok=True)
-            raise AppError(f"Could not store coach packet export: {exc}") from exc
+            raise AppError(f"无法保存 AI 复盘包：{exc}") from exc
         return {
             **saved,
             "deduplicated": False,
@@ -1492,7 +1593,6 @@ class ReplayCoachApp:
     def _sidebar_status_payload(self, setup: dict[str, Any]) -> dict[str, Any]:
         reviews = self.store.list_imports()
         latest_review = reviews[0] if reviews else None
-        removal_run = self.store.latest_removal_run()
         meta = self._meta_payload()
         meta_status = meta.get("status") or {}
         meta_snapshot = meta.get("snapshot") if isinstance(meta.get("snapshot"), dict) else None
@@ -1519,13 +1619,6 @@ class ReplayCoachApp:
         else:
             meta_row_status = "warn"
 
-        if removal_run:
-            removal_status = "ready"
-        elif reviews:
-            removal_status = "warn"
-        else:
-            removal_status = "missing"
-
         deck_count = int(meta_status.get("deck_count") or 0)
         if not deck_count and isinstance(meta_snapshot, dict):
             deck_count = len(meta_snapshot.get("decklists") or [])
@@ -1536,7 +1629,6 @@ class ReplayCoachApp:
             meta_status=meta_row_status,
             review_count=len(reviews),
             latest_import_id=str(latest_review["import_id"]) if latest_review else None,
-            removal_status=removal_status,
         )
 
         return {
@@ -1565,14 +1657,6 @@ class ReplayCoachApp:
                 "captured_at": meta_status.get("captured_at") or (meta_snapshot or {}).get("captured_at"),
                 "source_name": (meta_snapshot or {}).get("source_name") or meta_status.get("source_name"),
             },
-            "removal": {
-                "status": removal_status,
-                "ready": removal_run is not None,
-                "game_count": int((removal_run or {}).get("game_count") or 0),
-                "event_count": int((removal_run or {}).get("event_count") or 0),
-                "card_count": int((removal_run or {}).get("card_count") or 0),
-                "created_at": (removal_run or {}).get("created_at"),
-            },
             "backups": {
                 "status": "ready" if backups else "warn",
                 "count": len(backups),
@@ -1590,7 +1674,6 @@ class ReplayCoachApp:
         meta_status: str,
         review_count: int,
         latest_import_id: str | None,
-        removal_status: str,
     ) -> dict[str, str]:
         if not has_logs and review_count == 0:
             return {
@@ -1634,13 +1717,6 @@ class ReplayCoachApp:
                 "target": "dashboard",
                 "detail": "Logs are ready — import to create reviews.",
             }
-        if removal_status != "ready":
-            return {
-                "id": "rebuild_removal",
-                "label": "Rebuild Removal analytics",
-                "target": "removal",
-                "detail": "Saved games exist but Removal cache is empty.",
-            }
         return {
             "id": "review_latest",
             "label": "Open latest review",
@@ -1679,12 +1755,12 @@ class ReplayCoachApp:
         items.append(
             _readiness_item(
                 "arena_logs",
-                "Arena logs",
+                "Arena 日志",
                 "ready" if log_count else "missing",
                 (
-                    f"{log_count} default log file(s) found."
+                    f"已找到 {log_count} 个默认日志文件。"
                     if log_count
-                    else "No default Arena logs found. Paste a Player.log path or open MTGA once."
+                    else "未找到默认 Arena 日志。请填写 Player.log 路径，或先启动一次 MTG Arena。"
                 ),
             )
         )
@@ -1694,14 +1770,14 @@ class ReplayCoachApp:
         items.append(
             _readiness_item(
                 "card_db",
-                "Card database",
+                "卡库",
                 {"exists": "ready", "stale": "warn", "invalid": "warn"}.get(card_db_status, "missing"),
                 (
-                    f"The next import will refresh the card database from {card_db.get('source')}."
+                    f"下次导入会从此位置更新卡库：{card_db.get('source')}."
                     if card_db_status == "stale"
-                    else f"Compact card database found at {card_db.get('path')}."
+                    else f"已找到精简卡库：{card_db.get('path')}."
                     if card_db_status == "exists"
-                    else "Build the compact card database for readable card names."
+                    else "构建精简卡库后即可显示卡名。"
                 ),
             )
         )
@@ -1711,12 +1787,12 @@ class ReplayCoachApp:
         items.append(
             _readiness_item(
                 "meta_snapshot",
-                "BO1 Standard meta",
+                "标准 BO1 环境",
                 "ready" if meta_ready else "warn",
                 (
-                    f"{meta_status.get('deck_count') or len(meta_snapshot.get('decklists') or [])} decklist(s) from {meta_snapshot.get('source_name') or 'meta source'}."
+                    f"{meta_status.get('deck_count') or len(meta_snapshot.get('decklists') or [])} 份牌表，来源：{meta_snapshot.get('source_name') or '环境数据'}。"
                     if meta_ready and isinstance(meta_snapshot, dict)
-                    else "Refresh Untapped meta or paste a current BO1 Standard snapshot."
+                    else "刷新 Untapped 环境或粘贴最新的标准 BO1 快照。"
                 ),
             )
         )
@@ -1725,25 +1801,25 @@ class ReplayCoachApp:
             [
                 _readiness_item(
                     "raw_archives",
-                    "Raw log archives",
+                    "原始日志归档",
                     "ready" if archives.get("archive_count") else "warn",
                     (
-                        f"{archives.get('archive_count', 0)} archived log(s), {archives.get('total_bytes', 0)} bytes."
+                        f"{archives.get('archive_count', 0)} 个归档日志， {archives.get('total_bytes', 0)} 字节。"
                         if archives.get("archive_count")
-                        else "No raw logs archived yet. Use Archive current logs or import logs once."
+                        else "暂无原始日志归档。导入日志后会自动归档。"
                     ),
                 ),
                 _readiness_item(
                     "saved_reviews",
-                    "Saved reviews",
+                    "已保存的复盘",
                     "ready" if reviews else "warn",
-                    f"{len(reviews)} saved review(s) available." if reviews else "No saved reviews yet.",
+                    f"{len(reviews)} 条已保存的复盘。" if reviews else "暂无已保存的复盘。",
                 ),
                 _readiness_item(
                     "coach_packet_exports",
-                    "Coach packet exports",
+                    "AI 复盘包导出",
                     "ready",
-                    f"{exports.get('export_count', 0)} saved ZIP export(s), {exports.get('total_bytes', 0)} bytes.",
+                    f"{exports.get('export_count', 0)} 个已保存的 ZIP 导出文件， {exports.get('total_bytes', 0)} 字节。",
                 ),
             ]
         )
@@ -1775,9 +1851,9 @@ class ReplayCoachApp:
             items.append(
                 _readiness_item(
                     "log_scan",
-                    "Current log parse",
+                    "当前日志解析",
                     "warn",
-                    f"Could not scan current logs: {exc}",
+                    f"无法扫描当前日志：{exc}",
                 )
             )
             return {"error": str(exc)}
@@ -1787,12 +1863,12 @@ class ReplayCoachApp:
         items.append(
             _readiness_item(
                 "log_scan",
-                "Current log parse",
+                "当前日志解析",
                 "ready" if review_games else "warn",
                 (
-                    f"Parsed {len(games)} game(s), {len(review_games)} ranked BO1 Standard loss(es)."
+                    f"解析了 {len(games)} 局，其中 {len(review_games)} 局为标准排位 BO1 败局。"
                     if review_games
-                    else f"Parsed {len(games)} game(s), but no ranked BO1 Standard losses matched the default review filter."
+                    else f"解析了 {len(games)} 局，默认筛选条件下没有标准排位 BO1 败局。"
                 ),
             )
         )
@@ -1834,13 +1910,11 @@ class ReplayCoachApp:
                 try:
                     snapshot = refresh_default_meta_snapshot(self.store, ttl_hours=ttl_hours)
                     deck_count = len(snapshot.get("decklists") or [])
-                    removal_rebuild = self._rebuild_removal_after_meta_change()
                     actions.append(
                         {
                             "target": "meta",
                             "status": "refreshed",
-                            "message": f"Downloaded BO1 Standard meta snapshot with {deck_count} decklist(s).",
-                            "removal_rebuild": removal_rebuild,
+                            "message": f"已下载标准 BO1 环境快照，包含 {deck_count} 份牌表。",
                         }
                     )
                 except KnowledgeError as exc:
@@ -1856,7 +1930,7 @@ class ReplayCoachApp:
                     {
                         "target": "meta",
                         "status": "fresh",
-                        "message": "BO1 Standard meta snapshot is fresh.",
+                        "message": "标准 BO1 环境快照仍为最新。",
                     }
                 )
         else:
@@ -1864,7 +1938,7 @@ class ReplayCoachApp:
                 {
                     "target": "meta",
                     "status": "skipped",
-                    "message": "Meta refresh was disabled for this request.",
+                    "message": "本次请求已关闭环境快照刷新。",
                 }
             )
 
@@ -1928,33 +2002,6 @@ class ReplayCoachApp:
             "meta_snapshot": meta_snapshot,
         }
 
-    def _removal_snapshot_for_packet(
-        self,
-        import_id: str,
-        game_index: int,
-        match_id: str,
-    ) -> dict[str, Any]:
-        try:
-            return removal_coach_packet_snapshot(
-                self.store,
-                import_id=import_id,
-                game_index=game_index,
-                match_id=match_id,
-            )
-        except Exception as exc:
-            return {
-                "schema": "replaycoach.removal_snapshot.v1",
-                "generated_at": _utc_now(),
-                "scope": "ranked_bo1_standard",
-                "source": "removal_tab_cached_analytics",
-                "import_id": import_id,
-                "game_index": game_index,
-                "match_id": match_id,
-                "ready": False,
-                "game_relevant_event_count": 0,
-                "error": str(exc),
-            }
-
     def _save_meta(self, payload: dict[str, Any]) -> dict[str, Any]:
         if bool(payload.get("refresh_default")):
             try:
@@ -1964,9 +2011,7 @@ class ReplayCoachApp:
                 )
             except KnowledgeError as exc:
                 raise AppError(str(exc)) from exc
-            response = {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
-            response["removal_rebuild"] = self._rebuild_removal_after_meta_change()
-            return response
+            return {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
 
         text = _optional_str(payload.get("text"))
         if text:
@@ -1979,7 +2024,7 @@ class ReplayCoachApp:
             if not decklists:
                 raise AppError(
                     _meta_import_error_message(
-                        "Meta snapshot text did not include any recognizable decklists.",
+                        "环境快照文本中没有可识别的牌表。",
                         summary.get("parse_diagnostics"),
                     )
                 )
@@ -1992,13 +2037,11 @@ class ReplayCoachApp:
                 format_name=_optional_str(payload.get("format")) or "standard_bo1",
                 ttl_hours=_bounded_int(payload.get("ttl_hours"), default=24, minimum=1, maximum=24 * 14),
             )
-            response = {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
-            response["removal_rebuild"] = self._rebuild_removal_after_meta_change()
-            return response
+            return {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
 
         summary = payload.get("summary")
         if not isinstance(summary, dict):
-            raise AppError("Meta snapshot summary must be a JSON object.")
+            raise AppError("环境快照摘要必须是 JSON 对象。")
         decklists = payload.get("decklists")
         snapshot = save_meta_snapshot(
             self.store,
@@ -2009,76 +2052,7 @@ class ReplayCoachApp:
             format_name=_optional_str(payload.get("format")) or "standard_bo1",
             ttl_hours=_bounded_int(payload.get("ttl_hours"), default=24, minimum=1, maximum=24 * 14),
         )
-        response = {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
-        response["removal_rebuild"] = self._rebuild_removal_after_meta_change()
-        return response
-
-    def _rebuild_removal_after_meta_change(self) -> dict[str, Any]:
-        """Meta writes invalidate removal cache; rebuild when games still exist."""
-        try:
-            if not self.store.list_games_for_removal():
-                return {"ready": False, "skipped": True, "reason": "no_games"}
-            removal = rebuild_removal_analytics(
-                self.store,
-                force=False,
-                include_untapped_meta=True,
-                include_untapped_replays=True,
-            )
-            return {
-                "ready": bool((removal.get("cache") or {}).get("ready")),
-                "status": (removal.get("rebuild") or {}).get("status"),
-                "game_count": (removal.get("run") or {}).get("game_count"),
-                "card_count": (removal.get("cache") or {}).get("card_count"),
-                "event_count": (removal.get("cache") or {}).get("event_count"),
-            }
-        except Exception as exc:
-            return {"ready": False, "error": str(exc)}
-
-    def _removal_payload(self, environ: WSGIEnvironment) -> dict[str, Any]:
-        # Meta saves invalidate the removal cache. If games still exist, rebuild on
-        # read so the Removal tab never stays empty after a Settings meta refresh.
-        if self.store.latest_removal_run() is None and self.store.list_games_for_removal():
-            self._rebuild_removal_after_meta_change()
-        return removal_payload(
-            self.store,
-            source=_query_str(environ, "source", "all"),
-            group=_query_str(environ, "group", "all"),
-            actor=_query_str(environ, "actor", "all"),
-            confidence=_query_str(environ, "confidence", "all"),
-            result=_query_str(environ, "result", "all"),
-            query=_query_str(environ, "q", ""),
-            board_wipes_only=_query_bool(environ, "board_wipes_only", False),
-            meta_only=_query_bool(environ, "meta_only", False),
-            mode=_query_str(environ, "mode", "plays"),
-            limit=_query_int(environ, "limit", default=250),
-            offset=_query_int(environ, "offset", default=0),
-        )
-
-    def _rebuild_removal(self, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return rebuild_removal_analytics(
-                self.store,
-                force=bool(payload.get("force")),
-                include_untapped_meta=payload.get("include_untapped_meta") is not False,
-                include_untapped_replays=payload.get("include_untapped_replays") is not False,
-            )
-        except Exception as exc:
-            raise AppError(f"Removal analytics rebuild failed: {exc}") from exc
-
-    def _removal_card_path(self, path: str, environ: WSGIEnvironment) -> dict[str, Any]:
-        prefix = "/api/removal/cards/"
-        card_key = path[len(prefix):]
-        if not card_key:
-            raise AppError("Removal card key is required.", status="404 Not Found")
-        detail = removal_card_detail(
-            self.store,
-            card_key,
-            event_limit=_query_int(environ, "event_limit", default=25),
-            event_offset=_query_int(environ, "event_offset", default=0),
-        )
-        if detail is None:
-            raise AppError("Removal card was not found.", status="404 Not Found")
-        return detail
+        return {"snapshot": snapshot, "status": meta_snapshot_status(snapshot)}
 
     def _game_library_payload(self, environ: WSGIEnvironment) -> dict[str, Any]:
         return self.store.list_game_library(
@@ -2096,14 +2070,14 @@ class ReplayCoachApp:
             or parts[3] != "games"
             or parts[5] != "versions"
         ):
-            raise AppError("Route not found.", status="404 Not Found")
+            raise AppError("请求的路径不存在。", status="404 Not Found")
         try:
             game_index = int(parts[4])
         except ValueError as exc:
-            raise AppError("Game index must be an integer.") from exc
+            raise AppError("对局序号必须是整数。") from exc
         versions = self.store.list_game_versions(parts[2], game_index)
         if not versions:
-            raise AppError("Game was not found.", status="404 Not Found")
+            raise AppError("未找到对局。", status="404 Not Found")
         return {
             "schema": "replaycoach.game-detail-history.v1",
             "import_id": parts[2],
@@ -2114,21 +2088,21 @@ class ReplayCoachApp:
     def _reprocess_game(self, payload: dict[str, Any]) -> dict[str, Any]:
         import_id = _optional_str(payload.get("import_id"))
         if not import_id:
-            raise AppError("import_id is required for evidence reprocessing.")
+            raise AppError("重新解析证据需要 import_id。")
         selector_value = payload.get("game_index")
         if selector_value is None:
             selector_value = payload.get("match_id")
         selector = str(selector_value if selector_value is not None else "").strip()
         if not selector:
-            raise AppError("game_index or match_id is required for evidence reprocessing.")
+            raise AppError("重新解析证据需要 game_index 或 match_id。")
         stored_game = self.store.get_game(import_id, selector)
         if stored_game is None:
-            raise AppError("Game was not found.", status="404 Not Found")
+            raise AppError("未找到对局。", status="404 Not Found")
 
         archives = self._archives_for_game(import_id, stored_game.detail)
         if not archives:
             raise AppError(
-                "No immutable raw-log archive is linked to this game; reprocessing was not attempted.",
+                "此对局未关联原始日志归档，无法重新解析。",
                 status="409 Conflict",
             )
         card_catalog = _load_card_catalog(None, use_default=True)
@@ -2145,7 +2119,7 @@ class ReplayCoachApp:
                 )
             except OSError as exc:
                 raise AppError(
-                    f"Could not read immutable archive {archive.get('archive_id')}: {exc}"
+                    f"无法读取原始日志归档 {archive.get('archive_id')}：{exc}"
                 ) from exc
         candidates = [
             game
@@ -2154,8 +2128,8 @@ class ReplayCoachApp:
         ]
         if not candidates:
             raise AppError(
-                "The linked immutable archives no longer produced this match under the current parser; "
-                "the stored canonical detail was left unchanged.",
+                "当前解析器未从关联的原始日志归档找到这局。"
+                "已保存的对局证据已保留。",
                 status="409 Conflict",
             )
         candidate_game = max(candidates, key=_game_reprocessing_score)
@@ -2312,7 +2286,7 @@ class ReplayCoachApp:
     ) -> dict[str, Any]:
         parts = [part for part in path.split("/") if part]
         if len(parts) < 3 or parts[:2] != ["api", "imports"]:
-            raise AppError("Route not found.", status="404 Not Found")
+            raise AppError("请求的路径不存在。", status="404 Not Found")
         import_id = parts[2]
         session = self._get_session(import_id)
         if session is None:
@@ -2344,6 +2318,9 @@ class ReplayCoachApp:
                 else self.store.list_external_replay_artifacts
             )
             detail["external_artifacts"] = artifact_loader(import_id, game_index)
+            if review_transport:
+                detail = review_for_display(detail)
+                detail["ai_report"] = self.store.get_game_ai_report(session.games[game_index].match_id)
             return detail
 
         if (
@@ -2360,7 +2337,7 @@ class ReplayCoachApp:
             elif selector.isdigit() and int(selector) < len(snapshots):
                 snapshot_index = int(selector)
             else:
-                raise AppError("Snapshot was not found.", status="404 Not Found")
+                raise AppError("未找到快照。", status="404 Not Found")
             return {
                 "snapshot": snapshot_payload(snapshots[snapshot_index], index=snapshot_index),
                 "transport": {"version": 2, "lazy_snapshot": True},
@@ -2391,11 +2368,6 @@ class ReplayCoachApp:
                 detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    game_index,
-                    session.games[game_index].match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
             return privacy_preview_payload(
@@ -2422,11 +2394,6 @@ class ReplayCoachApp:
                 detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    game_index,
-                    session.games[game_index].match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
 
@@ -2447,11 +2414,6 @@ class ReplayCoachApp:
                 detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    game_index,
-                    session.games[game_index].match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
             bundle["export"] = self._save_coach_packet_export(
@@ -2478,7 +2440,7 @@ class ReplayCoachApp:
                 payload=payload,
             )
 
-        raise AppError("Route not found.", status="404 Not Found")
+        raise AppError("请求的路径不存在。", status="404 Not Found")
 
     def _read_stored_import_path(
         self,
@@ -2491,13 +2453,13 @@ class ReplayCoachApp:
         if method == "GET" and len(parts) == 3:
             stored_import = self.store.get_import_payload(import_id)
             if stored_import is None:
-                raise AppError("Import was not found.", status="404 Not Found")
+                raise AppError("未找到导入记录。", status="404 Not Found")
             return stored_import
 
         if method == "GET" and len(parts) == 4 and parts[3] == "validation-report":
             stored_import = self.store.get_import_payload(import_id)
             if stored_import is None:
-                raise AppError("Import was not found.", status="404 Not Found")
+                raise AppError("未找到导入记录。", status="404 Not Found")
             return validation_report_export_payload(stored_import)
 
         if method == "GET" and len(parts) == 5 and parts[3] == "games":
@@ -2507,7 +2469,7 @@ class ReplayCoachApp:
             else:
                 stored_game = self.store.get_game(import_id, parts[4])
             if stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             artifact_loader = (
                 self.store.list_external_replay_artifact_summaries
                 if review_transport
@@ -2516,6 +2478,10 @@ class ReplayCoachApp:
             stored_game.detail["external_artifacts"] = artifact_loader(
                 import_id, stored_game.game_index
             )
+            if review_transport:
+                detail = review_for_display(stored_game.detail)
+                detail["ai_report"] = self.store.get_game_ai_report(stored_game.match_id)
+                return detail
             return stored_game.detail
 
         if (
@@ -2526,7 +2492,7 @@ class ReplayCoachApp:
         ):
             snapshot = self.store.get_game_snapshot(import_id, parts[4], parts[6])
             if snapshot is None:
-                raise AppError("Snapshot was not found.", status="404 Not Found")
+                raise AppError("未找到快照。", status="404 Not Found")
             return {
                 "snapshot": snapshot,
                 "transport": {"version": 2, "lazy_snapshot": True},
@@ -2535,13 +2501,13 @@ class ReplayCoachApp:
         if method == "GET" and len(parts) == 6 and parts[3] == "games" and parts[5] == "report":
             stored_game = self.store.get_game(import_id, parts[4])
             if stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             return report_export_payload(stored_game.detail)
 
         if method == "GET" and len(parts) == 6 and parts[3] == "games" and parts[5] == "privacy-preview":
             stored_game = self.store.get_game(import_id, parts[4])
             if stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             artifacts = self.store.list_external_replay_artifacts(
                 import_id,
                 stored_game.game_index,
@@ -2553,11 +2519,6 @@ class ReplayCoachApp:
                 stored_game.detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    stored_game.game_index,
-                    stored_game.match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
             return privacy_preview_payload(
@@ -2572,7 +2533,7 @@ class ReplayCoachApp:
             stored_import = self.store.get_import_payload(import_id)
             stored_game = self.store.get_game(import_id, parts[4])
             if stored_import is None or stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             artifacts = self.store.list_external_replay_artifacts(
                 import_id,
                 stored_game.game_index,
@@ -2584,11 +2545,6 @@ class ReplayCoachApp:
                 stored_game.detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    stored_game.game_index,
-                    stored_game.match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
 
@@ -2596,7 +2552,7 @@ class ReplayCoachApp:
             stored_import = self.store.get_import_payload(import_id)
             stored_game = self.store.get_game(import_id, parts[4])
             if stored_import is None or stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             artifacts = self.store.list_external_replay_artifacts(
                 import_id,
                 stored_game.game_index,
@@ -2608,11 +2564,6 @@ class ReplayCoachApp:
                 stored_game.detail,
                 artifacts,
                 meta_snapshot=context["meta_snapshot"],
-                removal_snapshot=self._removal_snapshot_for_packet(
-                    import_id,
-                    stored_game.game_index,
-                    stored_game.match_id,
-                ),
                 card_catalog=_load_card_catalog(None, use_default=True),
             )
             bundle["export"] = self._save_coach_packet_export(
@@ -2627,7 +2578,7 @@ class ReplayCoachApp:
         if method == "POST" and len(parts) == 6 and parts[3] == "games" and parts[5] == "untapped-replay":
             stored_game = self.store.get_game(import_id, parts[4])
             if stored_game is None:
-                raise AppError("Game was not found.", status="404 Not Found")
+                raise AppError("未找到对局。", status="404 Not Found")
             return self._attach_untapped_replay(
                 import_id=import_id,
                 game_index=stored_game.game_index,
@@ -2636,7 +2587,7 @@ class ReplayCoachApp:
                 payload=payload,
             )
 
-        raise AppError("Import was not found.", status="404 Not Found")
+        raise AppError("未找到导入记录。", status="404 Not Found")
 
     def _auto_attach_untapped_companion_replays(
         self,
@@ -2840,7 +2791,7 @@ class ReplayCoachApp:
     ) -> dict[str, Any]:
         url = _optional_str(payload.get("url"))
         if not url:
-            raise AppError("Untapped replay URL is required.")
+            raise AppError("请提供 Untapped 回放链接。")
         return self._attach_untapped_replay_from_url(
             import_id=import_id,
             game_index=game_index,
@@ -2872,7 +2823,7 @@ class ReplayCoachApp:
                 path=f"untapped:{replay.short_id}",
             )
         except Exception as exc:  # Defensive boundary for frontend-discovered third-party replay payloads.
-            raise AppError(f"Untapped replay log could not be parsed: {exc}") from exc
+            raise AppError(f"无法解析 Untapped 回放日志：{exc}") from exc
         summaries = [
             game_summary_payload(index, game, redact_names=True)
             for index, game in enumerate(parsed.games)
@@ -2918,7 +2869,7 @@ class ReplayCoachApp:
     def _read_review_path(self, path: str, environ: WSGIEnvironment) -> dict[str, Any]:
         parts = [part for part in path.split("/") if part]
         if len(parts) < 3 or parts[:2] != ["api", "reviews"]:
-            raise AppError("Route not found.", status="404 Not Found")
+            raise AppError("请求的路径不存在。", status="404 Not Found")
         import_id = parts[2]
         translated_parts = ["api", "imports", *parts[2:]]
         return self._read_stored_import_path(import_id, translated_parts, "GET", {}, environ)
@@ -2926,11 +2877,11 @@ class ReplayCoachApp:
     def _delete_review_path(self, path: str) -> dict[str, Any]:
         parts = [part for part in path.split("/") if part]
         if len(parts) != 3 or parts[:2] != ["api", "reviews"]:
-            raise AppError("Route not found.", status="404 Not Found")
+            raise AppError("请求的路径不存在。", status="404 Not Found")
         import_id = parts[2]
         deleted = self.store.delete_import(import_id)
         if deleted is None:
-            raise AppError("Saved review was not found.", status="404 Not Found")
+            raise AppError("未找到已保存的复盘。", status="404 Not Found")
         with self._session_lock:
             self.sessions.pop(import_id, None)
         self._unlink_export_files(deleted.get("llm_exports") or [])
@@ -2978,19 +2929,23 @@ class ReplayCoachApp:
 
 def create_app(
     store: ReviewStore | None = None,
-) -> WSGIApplication:
+) -> ReplayCoachApp:
     return ReplayCoachApp(store=store)
 
 
 def run_app(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False) -> None:
     app = create_app()
-    with make_server(host, port, app, server_class=ThreadingWSGIServer) as server:
+    app.card_art.warm_up()
+    with make_server(host, port, app, server_class=ThreadingWSGIServer) as server, app.live_import.running():
         url = f"http://{host}:{port}"
-        print(f"MTG Arena Replay Coach running at {url}")
-        print("Press Ctrl+C to stop.")
+        print(f"MTG Arena ReplayCoach 已启动，地址：{url}")
+        print("按 Ctrl+C 停止服务。")
         if open_browser:
             webbrowser.open(url + "/")
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            app.stop_ai_analysis()
 
 
 SEASON_RESET_PATTERNS = (
@@ -3041,7 +2996,6 @@ def _season_reset_detection(parsed_logs: list[ParsedLog]) -> dict[str, Any]:
             "raw_log_archives",
             "coach_packet_exports",
             "external_replay_artifacts",
-            "removal_analytics_cache",
         ],
         "keeps": ["card_database", "app_settings", "backups"],
         "refreshes": ["untapped_meta"],
@@ -3060,7 +3014,6 @@ def _manual_season_reset_detection() -> dict[str, Any]:
             "raw_log_archives",
             "coach_packet_exports",
             "external_replay_artifacts",
-            "removal_analytics_cache",
         ],
         "keeps": ["card_database", "app_settings", "backups"],
         "refreshes": ["untapped_meta"],
@@ -3160,7 +3113,7 @@ def _resolve_log_paths(
     if path_arg:
         path = Path(os.path.expanduser(path_arg))
         if not _checked_exists(path):
-            raise AppError(f"Log file was not found: {path}")
+            raise AppError(f"未找到日志文件：{path}")
         paths = [path]
         if include_previous_logs and default_paths and _same_path(path, default_paths[0]):
             for default_path in default_paths[1:]:
@@ -3174,14 +3127,14 @@ def _resolve_log_paths(
     if existing_defaults:
         return existing_defaults if include_previous_logs else [existing_defaults[0]]
     checked = ", ".join(str(path) for path in default_paths)
-    raise AppError(f"No default MTG Arena log was found. Checked: {checked}")
+    raise AppError(f"未找到默认的 MTG Arena 日志。已检查：{checked}")
 
 
 def _checked_exists(path: Path) -> bool:
     try:
         return path.exists()
     except OSError as exc:
-        raise AppError(f"Could not access log file {path}: {exc}") from exc
+        raise AppError(f"无法访问日志文件 {path}: {exc}") from exc
 
 
 def _same_path(left: Path, right: Path) -> bool:
@@ -3224,13 +3177,13 @@ def _corroborate_untapped_games(match_id: str, games: list[GameSummary]) -> dict
                 "matched_game_index": index,
                 "matched_match_id": game.match_id,
                 "usable_for_coaching": True,
-                "notes": ["Untapped replay log contained the same match ID as the local Arena log."],
+                "notes": ["Untapped 回放日志与本地 Arena 日志的对局 ID 一致。"],
             }
     if len(games) == 1:
         game = games[0]
         if game.match_id != match_id:
             notes.append(
-                "Untapped replay log contained one parsed game, but its match ID did not match the selected local game."
+                "Untapped 回放只解析出一局，且对局 ID 与选中的本地对局不一致。"
             )
         return {
             "status": "single_game_mismatch",
@@ -3247,8 +3200,8 @@ def _corroborate_untapped_games(match_id: str, games: list[GameSummary]) -> dict
         "matched_match_id": None,
         "usable_for_coaching": False,
         "notes": [
-            "Untapped replay log did not contain a game with the selected local match ID.",
-            f"Parsed {len(games)} game(s) from the Untapped replay payload.",
+            "Untapped 回放未找到与本地对局 ID 一致的对局。",
+            f"已从 Untapped 回放中解析 {len(games)} 局。",
         ],
     }
 
@@ -3277,14 +3230,14 @@ def _meta_import_error_message(message: str, diagnostics: Any) -> str:
     if not isinstance(diagnostics, dict):
         return message
     parts = [
-        f"{diagnostics.get('line_count', 0)} non-empty line(s)",
-        f"{diagnostics.get('json_payload_count', 0)} JSON payload(s)",
-        f"{diagnostics.get('metadata_line_count', 0)} metadata line(s)",
-        f"{diagnostics.get('ignored_line_count', 0)} ignored line(s)",
+        f"{diagnostics.get('line_count', 0)} 行非空数据",
+        f"{diagnostics.get('json_payload_count', 0)} 份 JSON 数据",
+        f"{diagnostics.get('metadata_line_count', 0)} 行元数据",
+        f"{diagnostics.get('ignored_line_count', 0)} 行已忽略内容",
     ]
     warnings = diagnostics.get("warnings") if isinstance(diagnostics.get("warnings"), list) else []
     warning_text = "; ".join(str(warning) for warning in warnings if warning)
-    suffix = f" Parsed source shape: {', '.join(parts)}."
+    suffix = f" 读入的数据包括{'、'.join(parts)}。"
     if warning_text:
         suffix += f" {warning_text}"
     return message + suffix
@@ -3441,7 +3394,7 @@ def _pipeline_payload(
         ),
         "total_duration_ms": round((time.perf_counter() - started) * 1000, 2),
         "stages": stages,
-        "retryable_optional_stages": ["optional_replay_enrichment", "removal_index"],
+        "retryable_optional_stages": ["optional_replay_enrichment"],
         "core_evidence_committed_before_optional_stages": core_evidence_committed,
     }
 
@@ -3475,7 +3428,7 @@ def _load_card_catalog(source: str | None, use_default: bool) -> CardCatalog | N
     try:
         catalog = CardCatalog.from_source(card_source)
     except (OSError, ValueError, EOFError, CardCatalogError) as exc:
-        raise AppError(f"Could not load card database: {exc}") from exc
+        raise AppError(f"无法加载卡库：{exc}") from exc
     if fingerprint is not None:
         with _CARD_CATALOG_CACHE_LOCK:
             _CARD_CATALOG_CACHE[fingerprint] = catalog
@@ -3529,9 +3482,9 @@ def _parse_game_index(selector: str, games: list[GameSummary]) -> int:
         for index, game in enumerate(games):
             if game.match_id == selector:
                 return index
-        raise AppError(f"No game matched selector: {selector}", status="404 Not Found")
+        raise AppError(f"没有与该选择器匹配的对局：{selector}", status="404 Not Found")
     if index < 0 or index >= len(games):
-        raise AppError(f"No game matched index: {index}", status="404 Not Found")
+        raise AppError(f"没有与该序号匹配的对局：{index}", status="404 Not Found")
     return index
 
 
@@ -3611,7 +3564,7 @@ def _build_default_card_db(source: str) -> dict[str, Any]:
     try:
         catalog = build_card_catalog(source, DEFAULT_CARD_DB_PATH)
     except (OSError, ValueError, EOFError, CardCatalogError) as exc:
-        raise AppError(f"Could not build card database: {exc}") from exc
+        raise AppError(f"无法构建卡库：{exc}") from exc
     return {
         "path": str(DEFAULT_CARD_DB_PATH),
         "source": str(source),
@@ -3626,9 +3579,9 @@ def _read_json(environ: WSGIEnvironment) -> dict[str, Any]:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
-        raise AppError(f"Request body was not valid JSON: {exc}") from exc
+        raise AppError(f"请求内容包含无效的 JSON：{exc}") from exc
     if not isinstance(payload, dict):
-        raise AppError("Request body must be a JSON object.")
+        raise AppError("请求内容必须是 JSON 对象。")
     return payload
 
 
@@ -3709,10 +3662,8 @@ def _runtime_payload() -> dict[str, Any]:
         ),
         "required_ui_markers": {
             "workflow_nav": "workflow-nav" in INDEX_HTML,
-            "untapped_replay": "Import Untapped replay" in INDEX_HTML,
+            "untapped_replay": 'id="untapped-import-button"' in INDEX_HTML,
             "meta_settings": 'id="meta-summary"' in INDEX_HTML,
-            "removal_tab": 'data-workflow-target="removal"' in INDEX_HTML
-            and 'id="removal-card-table"' in INDEX_HTML,
             "coach_packet": 'id="export-packet-button"' in INDEX_HTML,
         },
     }
@@ -3787,11 +3738,11 @@ def _text_response(
 
 
 INDEX_HTML = """<!doctype html>
-<html lang="en">
+<html lang="@@locale@@">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MTG Arena Replay Coach</title>
+  <title>@@app.title@@</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body data-workflow-view="dashboard">
@@ -3802,48 +3753,51 @@ INDEX_HTML = """<!doctype html>
           <h1>Replay Coach</h1>
         </div>
       </div>
-      <nav class="workflow-nav" aria-label="Workflow">
-        <button type="button" class="workflow-step active" data-workflow-target="dashboard"><span class="step-index">1</span><span class="step-label">Import</span></button>
-        <button type="button" class="workflow-step" data-workflow-target="review"><span class="step-index">2</span><span class="step-label">Review</span></button>
-        <button type="button" class="workflow-step" data-workflow-target="download"><span class="step-index">3</span><span class="step-label">Download</span></button>
-        <button type="button" class="workflow-step" data-workflow-target="removal"><span class="step-index">4</span><span class="step-label">Removal</span></button>
-        <button type="button" class="workflow-step" data-workflow-target="settings"><span class="step-index">5</span><span class="step-label">Settings</span></button>
+      <nav class="workflow-nav" aria-label="@@nav.label@@">
+        <button type="button" class="workflow-step active" data-workflow-target="dashboard"><span class="step-index">1</span><span class="step-label">@@nav.import@@</span></button>
+        <button type="button" class="workflow-step" data-workflow-target="review"><span class="step-index">2</span><span class="step-label">@@nav.review@@</span></button>
+        <button type="button" class="workflow-step" data-workflow-target="download"><span class="step-index">3</span><span class="step-label">@@nav.export@@</span></button>
+        <button type="button" class="workflow-step" data-workflow-target="settings"><span class="step-index">4</span><span class="step-label">@@nav.settings@@</span></button>
       </nav>
       <div class="sidebar-health">
-        <div class="pane-title">Status</div>
+        <div class="pane-title">@@nav.status@@</div>
         <div id="setup-status" class="setup-status"></div>
       </div>
     </aside>
 
     <section class="stage">
-      <section class="dashboard-detail workflow-panel" data-workflow-panel="dashboard" data-workflow-section="dashboard" aria-label="Import">
+      <section class="dashboard-detail workflow-panel" data-workflow-panel="dashboard" data-workflow-section="dashboard" aria-label="@@nav.import@@">
         <div class="hero">
           <div class="hero-text">
-            <h2>Coach my ranked BO1 Standard games</h2>
-            <p>Import your MTG Arena logs, review a game turn by turn, then download a packet to feed to a chatbot. Logs are archived automatically.</p>
+            <h2>@@import.title@@</h2>
+            <p id="live-import-status" class="meta" role="status"></p>
           </div>
           <form id="import-form" class="import-form hero-import">
-            <button type="submit" class="primary hero-cta">Import Arena logs</button>
+            <button type="submit" class="secondary">@@import.action@@</button>
           </form>
         </div>
         <div id="import-progress" class="import-progress" hidden>
           <div class="import-progress-head">
-            <strong id="import-progress-title">Preparing import</strong>
+            <strong id="import-progress-title">@@import.prepare@@</strong>
             <span id="import-progress-percent">0%</span>
           </div>
-          <div id="import-progress-track" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Import progress">
+          <div id="import-progress-track" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="@@import.progress@@">
             <div id="import-progress-bar" class="progress-fill"></div>
           </div>
-          <small id="import-progress-detail">Checking local setup...</small>
+          <small id="import-progress-detail">@@import.checking@@</small>
         </div>
         <div id="import-meta" class="meta"></div>
         <div class="dashboard-reviews">
           <div class="card reviews-search-card">
-            <input id="saved-search" class="saved-search" type="text" autocomplete="off" placeholder="Search saved reviews">
+            <input id="match-search" class="saved-search" type="search" autocomplete="off" aria-label="@@matches.search@@" placeholder="@@matches.search@@">
           </div>
           <div class="card reviews-list-card">
-            <div class="pane-title">Saved Logs</div>
-            <div id="saved-list" class="saved-list"></div>
+            <div id="match-list" class="saved-list"></div>
+            <div id="match-pagination" class="match-pagination" hidden>
+              <button id="match-previous" type="button" class="secondary">@@matches.previous@@</button>
+              <span id="match-page" class="meta" aria-live="polite"></span>
+              <button id="match-next" type="button" class="secondary">@@matches.next@@</button>
+            </div>
           </div>
         </div>
         <div class="hidden-inputs" hidden aria-hidden="true">
@@ -3852,222 +3806,131 @@ INDEX_HTML = """<!doctype html>
           <input id="include-previous-logs" type="checkbox" checked>
           <input id="standard-ranked-only" type="checkbox" checked>
           <input id="losses-only" type="checkbox">
-          <button id="build-card-db-button" type="button">Build card database</button>
+          <button id="build-card-db-button" type="button">@@import.build_catalog@@</button>
           <div id="validation-summary"></div>
-          <div id="dashboard-summary"></div>
         </div>
       </section>
 
       <header class="topbar workflow-panel" data-workflow-panel="review download">
         <div class="topbar-main">
-          <h2 id="game-title">No game loaded</h2>
+          <h2 id="game-title">@@review.no_game@@</h2>
           <div id="game-meta" class="meta"></div>
         </div>
         <div class="topbar-actions">
-          <button id="clear-game-button" type="button" class="secondary topbar-clear">Change game</button>
+          <button id="clear-game-button" type="button" class="secondary topbar-clear">@@review.switch_game@@</button>
         </div>
       </header>
 
-      <section class="screen workflow-panel" data-workflow-panel="review" data-workflow-section="review" aria-label="Review">
+      <section class="screen workflow-panel" data-workflow-panel="review" data-workflow-section="review" aria-label="@@nav.review@@">
         <div class="review-layout">
           <aside class="game-picker">
-            <div class="pane-title">Games in this import</div>
-            <div id="game-list" class="game-list"><div class="empty">Import logs to list your games.</div></div>
+            <div class="pane-title">@@review.imported_games@@</div>
+            <div id="game-list" class="game-list"><div class="empty">@@review.games_empty@@</div></div>
           </aside>
           <div class="review-main">
-            <div class="panel">
+            <section class="panel ai-analysis-card" aria-labelledby="ai-analysis-title">
               <div class="pane-head">
-                <div class="pane-title">What happened</div>
+                <h3 id="ai-analysis-title" class="pane-title">@@review.ai_title@@</h3>
+                <button id="ai-analysis-button" type="button" class="primary ai-analysis-button"
+                  aria-controls="ai-analysis-panel" title="@@review.ai_hint@@" disabled>@@review.ai_action@@</button>
               </div>
-              <div id="analysis-view" class="analysis empty">Select a parsed game to see the report.</div>
+              <div id="ai-analysis-panel" class="ai-analysis-panel" hidden>
+                <div id="ai-analysis-status" class="meta" role="status" hidden></div>
+                <article id="ai-analysis-result" class="ai-analysis-result"></article>
+              </div>
+            </section>
+            <div class="panel review-analysis-card">
+              <div class="pane-title">@@review.analysis@@</div>
+              <div id="analysis-view" class="analysis empty">@@review.analysis_empty@@</div>
             </div>
-            <div class="panel">
+            <div class="panel review-board-card">
               <div class="pane-head board-state-head">
-                <div class="pane-title">Board state</div>
+                <div class="pane-title">@@review.board@@</div>
                 <div class="snapshot-control">
-                  <label for="snapshot-select">Snapshot</label>
+                  <label for="snapshot-select">@@review.snapshot@@</label>
                   <select id="snapshot-select" disabled></select>
                 </div>
               </div>
-              <div id="snapshot-view" class="snapshot empty">Import a log and pick a game to inspect the board.</div>
+              <div id="snapshot-view" class="snapshot empty">@@review.snapshot_empty@@</div>
             </div>
             <div class="panel timeline-panel">
-              <div class="pane-title">Game timeline</div>
-              <div id="timeline-view" class="timeline empty">No timeline loaded. Click an event to jump the board to that moment.</div>
+              <div class="pane-title">@@review.timeline@@</div>
+              <div id="timeline-view" class="timeline empty">@@review.timeline_empty@@</div>
             </div>
           </div>
         </div>
       </section>
 
-      <section class="screen workflow-panel" data-workflow-panel="download" data-workflow-section="download" aria-label="Download">
+      <section class="screen workflow-panel" data-workflow-panel="download" data-workflow-section="download" aria-label="@@nav.export@@">
         <div class="card download-card">
           <div class="pane-head">
-            <div class="pane-title">Coach packet</div>
-            <button id="export-packet-button" class="primary" type="button" disabled>Export</button>
+            <div class="pane-title">@@export.title@@</div>
+            <button id="export-packet-button" class="primary" type="button" disabled>@@nav.export@@</button>
           </div>
-          <div id="download-replay-link" class="download-replay-link empty">Pick a game to see its replay link.</div>
+          <div id="download-replay-link" class="download-replay-link empty">@@export.replay_empty@@</div>
         </div>
         <div class="card">
-          <div class="pane-title">Packet contents</div>
-          <div id="privacy-preview" class="privacy-preview empty">Pick a game in Review to see what the packet includes.</div>
+          <div class="pane-title">@@export.contents@@</div>
+          <div id="privacy-preview" class="privacy-preview empty">@@export.contents_empty@@</div>
         </div>
         <div class="card untapped-card">
           <div class="pane-head">
-            <div class="pane-title">Untapped replay</div>
-            <span id="untapped-attached-badge" class="attach-badge" hidden>Attached</span>
+            <div class="pane-title">@@export.untapped@@</div>
+            <span id="untapped-attached-badge" class="attach-badge" hidden>@@export.attached@@</span>
           </div>
-          <p class="muted">Add information from the Untapped replay of this game to the packet.</p>
+          <p class="muted">@@export.untapped_description@@</p>
           <label>
-            <span>Untapped replay URL</span>
+            <span>@@export.untapped_url@@</span>
             <input id="untapped-url" type="text" autocomplete="off" placeholder="https://mtga.untapped.gg/replay/...">
           </label>
-          <button id="untapped-import-button" class="secondary" type="button" disabled>Import Untapped replay</button>
-          <div id="untapped-replay-helper" class="replay-helper empty">Select a game to see its replay match.</div>
+          <button id="untapped-import-button" class="secondary" type="button" disabled>@@export.import_untapped@@</button>
+          <div id="untapped-replay-helper" class="replay-helper empty">@@export.replay_match_empty@@</div>
           <div id="external-evidence-view" class="external-evidence empty"></div>
         </div>
       </section>
 
-      <section class="screen workflow-panel removal-screen" data-workflow-panel="removal" data-workflow-section="removal" aria-label="Removal">
-        <div class="screen-head removal-head">
-          <div>
-            <h2>Removal Radar</h2>
-            <p>Top opponent interaction to expect in ranked BO1 Standard.</p>
-            <div id="removal-status" class="meta">Removal analytics have not been loaded yet.</div>
-          </div>
-          <div class="button-row">
-            <button id="removal-rebuild-button" class="secondary" type="button">Refresh</button>
-          </div>
-        </div>
-        <div id="removal-progress" class="import-progress removal-progress" hidden>
-          <div class="import-progress-head">
-            <strong id="removal-progress-title">Building removal analytics</strong>
-            <span id="removal-progress-percent">0%</span>
-          </div>
-          <div id="removal-progress-track" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Removal analytics progress">
-            <div id="removal-progress-bar" class="progress-fill"></div>
-          </div>
-          <small id="removal-progress-detail">Reading stored games, replay artifacts, and meta snapshots.</small>
-        </div>
-        <div class="card removal-filters-card">
-          <div class="removal-filters">
-            <label class="removal-search-field">
-              <span>Search</span>
-              <input id="removal-search" type="text" autocomplete="off" placeholder="Card, deck, archetype">
-            </label>
-            <div class="removal-mode-control" aria-label="Graph mode">
-              <span>Graph</span>
-              <div class="segmented-control" id="removal-mode-buttons">
-                <button type="button" class="active" data-removal-mode="plays">Plays</button>
-                <button type="button" data-removal-mode="decks">Decks</button>
-              </div>
-            </div>
-            <div class="removal-category-control" aria-label="Category">
-              <span>Category</span>
-              <div class="chip-row" id="removal-category-buttons">
-                <button type="button" class="active" data-removal-group="all">All</button>
-                <button type="button" data-removal-group="bounce_tempo">Bounce</button>
-                <button type="button" data-removal-group="counterspell">Counters</button>
-                <button type="button" data-removal-group="removal">Removal</button>
-                <button type="button" data-removal-group="board_wipe">Wipes</button>
-              </div>
-            </div>
-            <label class="removal-archetype-field">
-              <span>Archetype</span>
-              <select id="removal-archetype-filter">
-                <option value="all">All archetypes</option>
-              </select>
-            </label>
-            <select id="removal-group-filter" hidden aria-hidden="true">
-              <option value="all">All groups</option>
-              <option value="bounce_tempo">Bounce/tempo</option>
-              <option value="counterspell">Counterspells</option>
-              <option value="removal">Removal</option>
-              <option value="board_wipe">Board wipes</option>
-            </select>
-          </div>
-          <div class="removal-filter-timing">
-            <div id="removal-timing-strip" class="removal-timing-strip empty">No local timing yet.</div>
-          </div>
-        </div>
-        <div class="card removal-graph-card">
-          <div class="pane-head">
-            <div>
-              <div class="pane-title">Top cards to play around</div>
-            </div>
-            <small id="removal-graph-count">0 cards</small>
-          </div>
-          <div id="removal-threat-chart" class="removal-threat-chart empty">Build removal analytics to populate the graph.</div>
-        </div>
-
-        <div class="card removal-table-card">
-          <div class="pane-head">
-            <div class="pane-title">Card list</div>
-            <small id="removal-table-count">0 cards</small>
-          </div>
-          <div class="removal-table-wrap">
-            <table class="removal-table">
-              <thead>
-                <tr>
-                  <th>Card</th>
-                  <th>Category</th>
-                  <th>Cost</th>
-                  <th>Untapped</th>
-                  <th>Opponent</th>
-                  <th>Turns</th>
-                  <th>Archetypes</th>
-                  <th>Evidence</th>
-                </tr>
-              </thead>
-              <tbody id="removal-card-table">
-                <tr><td colspan="8" class="empty">Build removal analytics to populate this table.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-        <div id="removal-detail-overlay" class="removal-drawer-overlay" hidden>
-          <aside class="removal-drawer" role="dialog" aria-modal="true" aria-labelledby="removal-detail-name">
-            <div id="removal-card-detail" class="removal-card-detail empty">Select a removal card to inspect opponent timing and Untapped context.</div>
-          </aside>
-        </div>
-      </section>
-
-      <section class="screen workflow-panel" data-workflow-panel="settings" data-workflow-section="settings" aria-label="Settings">
+      <section class="screen workflow-panel" data-workflow-panel="settings" data-workflow-section="settings" aria-label="@@nav.settings@@">
         <div class="screen-head">
-          <h2>Settings</h2>
+          <h2>@@nav.settings@@</h2>
         </div>
         <div class="settings-grid">
           <div class="card">
-            <div class="pane-title">Local readiness</div>
-            <div id="settings-readiness" class="settings-readiness empty">Loading local readiness...</div>
+            <div class="pane-title">@@settings.readiness@@</div>
+            <div id="settings-readiness" class="settings-readiness empty">@@settings.checking@@</div>
           </div>
           <div class="card">
             <div class="pane-head">
-              <div class="pane-title">BO1 Standard meta</div>
-              <button id="meta-refresh-button" class="secondary setup-action" type="button">Refresh Untapped meta</button>
+              <div class="pane-title">@@settings.meta@@</div>
+              <button id="meta-refresh-button" class="secondary setup-action" type="button">@@settings.refresh_meta@@</button>
             </div>
-            <div id="meta-summary" class="meta-summary empty">No BO1 Standard meta snapshot yet.</div>
+            <div id="meta-summary" class="meta-summary empty">@@settings.meta_empty@@</div>
             <div class="hidden-inputs" hidden aria-hidden="true">
               <textarea id="meta-text" class="meta-text"></textarea>
-              <button id="meta-import-button" type="button">Save pasted meta snapshot</button>
+              <button id="meta-import-button" type="button">@@settings.import_meta@@</button>
             </div>
           </div>
           <div class="card">
-            <div class="pane-title">Arena log path</div>
-            <p class="muted">Blank uses the auto-detected <code>Player.log</code>. Change this only if your logs live somewhere unusual.</p>
+            <div class="pane-title">@@settings.log_path@@</div>
+            <p class="muted">@@settings.log_help@@</p>
             <label>
-              <span>Custom Player.log path</span>
-              <input id="log-path" name="path" type="text" autocomplete="off" placeholder="Auto-detected Player.log">
+              <span>@@settings.log_custom@@</span>
+              <input id="log-path" name="path" type="text" autocomplete="off" placeholder="@@settings.log_placeholder@@">
             </label>
+            <details id="log-history">
+              <summary>@@import.saved@@</summary>
+              <input id="saved-search" class="saved-search" type="search" autocomplete="off" aria-label="@@import.search@@" placeholder="@@import.search@@">
+              <div id="saved-list" class="saved-list"></div>
+            </details>
           </div>
           <div class="card">
-            <div class="pane-title">Backups and season reset</div>
-            <p class="muted">Create a restore point of local app data (reviews, analytics, logs, card names). Import on a backup row to put that snapshot back. Seasonal Reset backs up first, then clears history and refreshes Untapped meta.</p>
-            <div id="season-backup-summary" class="meta-summary empty">Loading backups...</div>
+            <div class="pane-title">@@settings.backups@@</div>
+            <p class="muted">@@settings.backup_help@@</p>
+            <div id="season-backup-summary" class="meta-summary empty">@@settings.loading_backups@@</div>
             <div id="season-backup-list" class="readiness-list"></div>
             <div class="settings-inline-actions">
-              <button id="create-season-backup-button" class="secondary setup-action" type="button">Create Backup</button>
-              <button id="clear-season-backups-button" class="secondary setup-action" type="button">Clear Backups</button>
-              <button id="manual-season-reset-button" class="secondary setup-action" type="button">Seasonal Reset</button>
+              <button id="create-season-backup-button" class="secondary setup-action" type="button">@@settings.create_backup@@</button>
+              <button id="clear-season-backups-button" class="secondary setup-action" type="button">@@settings.clear_backups@@</button>
+              <button id="manual-season-reset-button" class="secondary setup-action" type="button">@@settings.reset_season@@</button>
             </div>
             <div id="season-backup-status" class="meta" aria-live="polite"></div>
           </div>
@@ -4075,6 +3938,8 @@ INDEX_HTML = """<!doctype html>
       </section>
     </section>
   </main>
+  <div id="ai-card-preview" class="ai-card-preview" hidden></div>
+  <script src="/assets/markdown-it.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
@@ -4090,16 +3955,10 @@ APP_JS = r"""const state = {
   setup: {},
   seasonBackups: {backups: [], summary: {}},
   selectedGame: null,
+  aiAnalyses: new Map(),
   selectedTimelineEventKey: null,
   importBusy: false,
   importProgressTimers: [],
-  removal: null,
-  selectedRemovalCardKey: null,
-  removalGraphMode: "plays",
-  removalArchetype: "all",
-  selectedRemovalTurn: null,
-  removalBusy: false,
-  removalProgressTimers: [],
 };
 
 const els = {
@@ -4113,6 +3972,7 @@ const els = {
   setupStatus: document.getElementById("setup-status"),
   buildCardDbButton: document.getElementById("build-card-db-button"),
   importMeta: document.getElementById("import-meta"),
+  liveImportStatus: document.getElementById("live-import-status"),
   importProgress: document.getElementById("import-progress"),
   importProgressTitle: document.getElementById("import-progress-title"),
   importProgressPercent: document.getElementById("import-progress-percent"),
@@ -4133,10 +3993,16 @@ const els = {
   metaRefreshButton: document.getElementById("meta-refresh-button"),
   savedSearch: document.getElementById("saved-search"),
   savedList: document.getElementById("saved-list"),
+  logHistory: document.getElementById("log-history"),
+  matchList: document.getElementById("match-list"),
+  matchSearch: document.getElementById("match-search"),
+  matchPagination: document.getElementById("match-pagination"),
+  matchPrevious: document.getElementById("match-previous"),
+  matchNext: document.getElementById("match-next"),
+  matchPage: document.getElementById("match-page"),
   gameList: document.getElementById("game-list"),
   gameTitle: document.getElementById("game-title"),
   gameMeta: document.getElementById("game-meta"),
-  dashboardSummary: document.getElementById("dashboard-summary"),
   snapshotSelect: document.getElementById("snapshot-select"),
   clearGameButton: document.getElementById("clear-game-button"),
   exportPacketButton: document.getElementById("export-packet-button"),
@@ -4149,27 +4015,12 @@ const els = {
   untappedAttachedBadge: document.getElementById("untapped-attached-badge"),
   snapshotView: document.getElementById("snapshot-view"),
   analysisView: document.getElementById("analysis-view"),
+  aiAnalysisButton: document.getElementById("ai-analysis-button"),
+  aiAnalysisPanel: document.getElementById("ai-analysis-panel"),
+  aiAnalysisStatus: document.getElementById("ai-analysis-status"),
+  aiAnalysisResult: document.getElementById("ai-analysis-result"),
+  aiCardPreview: document.getElementById("ai-card-preview"),
   timelineView: document.getElementById("timeline-view"),
-  removalStatus: document.getElementById("removal-status"),
-  removalRebuildButton: document.getElementById("removal-rebuild-button"),
-  removalProgress: document.getElementById("removal-progress"),
-  removalProgressTitle: document.getElementById("removal-progress-title"),
-  removalProgressPercent: document.getElementById("removal-progress-percent"),
-  removalProgressTrack: document.getElementById("removal-progress-track"),
-  removalProgressBar: document.getElementById("removal-progress-bar"),
-  removalProgressDetail: document.getElementById("removal-progress-detail"),
-  removalGraphCount: document.getElementById("removal-graph-count"),
-  removalThreatChart: document.getElementById("removal-threat-chart"),
-  removalTimingStrip: document.getElementById("removal-timing-strip"),
-  removalModeButtons: document.getElementById("removal-mode-buttons"),
-  removalCategoryButtons: document.getElementById("removal-category-buttons"),
-  removalSearch: document.getElementById("removal-search"),
-  removalGroupFilter: document.getElementById("removal-group-filter"),
-  removalArchetypeFilter: document.getElementById("removal-archetype-filter"),
-  removalTableCount: document.getElementById("removal-table-count"),
-  removalCardTable: document.getElementById("removal-card-table"),
-  removalDetailOverlay: document.getElementById("removal-detail-overlay"),
-  removalCardDetail: document.getElementById("removal-card-detail"),
 };
 
 for (const button of document.querySelectorAll("[data-workflow-target]")) {
@@ -4178,6 +4029,7 @@ for (const button of document.querySelectorAll("[data-workflow-target]")) {
 
 function activateWorkflow(target) {
   if (!target) return;
+  hideAIReportCardPreview();
   document.body.dataset.workflowView = target;
   for (const button of document.querySelectorAll(".workflow-step")) {
     button.classList.toggle("active", button.dataset.workflowTarget === target);
@@ -4187,7 +4039,6 @@ function activateWorkflow(target) {
     loadReadiness();
     loadSeasonBackups();
   }
-  if (target === "removal") loadRemoval();
   window.scrollTo({top: 0, behavior: "smooth"});
 }
 
@@ -4198,7 +4049,7 @@ async function api(path, options = {}) {
   });
   const payload = await response.json();
   if (!response.ok) {
-    throw new Error(payload.error || `Request failed: ${response.status}`);
+    throw new Error(payload.error || `请求失败： ${response.status}`);
   }
   return payload;
 }
@@ -4273,20 +4124,37 @@ function classToken(value) {
   return token || "unknown";
 }
 
+function labelZh(value) {
+  if (value == null) return "";
+  const label = String(value);
+  if (Object.hasOwn(translations.labels, label)) return translations.labels[label];
+  const seat = /^[Ss]eat (\d+)$/.exec(label);
+  return seat ? t("review.seat", {seat: seat[1]}) : label;
+}
+
+function t(key, values = {}) {
+  return translations.messages[key].replace(/\{([a-z_]+)\}/g, (_, name) => String(values[name] ?? ""));
+}
+
+function queueLabel(game) {
+  const queue = game.queue || game.event_id;
+  return game.ranked_bo1_standard_candidate ? t("review.standard_ranked_bo1") : labelZh(queue || t("review.unknown_queue"));
+}
+
 function turnLabel(value) {
-  return value ? `T${value}` : "--";
+  return value ? t("review.turn", {turn: value}) : "--";
 }
 
 function seatLabel(seat, game) {
-  if (Number(seat) === game.player_seat_id) return "Player";
-  if (Number(seat) === game.opponent_seat_id) return "Opponent";
-  return `Seat ${seat}`;
+  if (Number(seat) === game.player_seat_id) return labelZh("player");
+  if (Number(seat) === game.opponent_seat_id) return labelZh("opponent");
+  return t("review.seat", {seat});
 }
 
 function numberLabel(value) {
   const number = Number(value || 0);
   if (!Number.isFinite(number)) return "0";
-  return Math.round(number).toLocaleString("en-US");
+  return Math.round(number).toLocaleString(translations.locale);
 }
 
 async function loadDefaultPaths() {
@@ -4310,33 +4178,28 @@ function renderSetupStatus(setup) {
   const logs = sidebar.logs || {};
   const reviews = sidebar.reviews || {};
   const meta = sidebar.meta || {};
-  const removal = sidebar.removal || {};
   const backups = sidebar.backups || {};
 
   const logDetail = logs.status === "ready"
-    ? (relativeTimeLabel(logs.latest_modified_time_ns) || `${logs.count || 0} file(s)`)
-    : "missing";
+    ? (relativeTimeLabel(logs.latest_modified_time_ns) || `${logs.count || 0} 个文件`)
+    : "缺失";
   const reviewDetail = reviews.count
-    ? `${numberLabel(reviews.count)} · ${relativeTimeLabel(reviews.latest_created_at) || "saved"}`
-    : "none yet";
+    ? `${numberLabel(reviews.count)} · ${relativeTimeLabel(reviews.latest_created_at) || "已保存"}`
+    : "暂无";
   const metaDetail = meta.status === "missing"
-    ? "none"
+    ? "无"
     : meta.status === "ready"
-      ? `fresh · ${numberLabel(meta.deck_count)} deck(s)`
-      : `stale · refresh`;
-  const removalDetail = removal.ready
-    ? `${numberLabel(removal.event_count)} plays · ${numberLabel(removal.game_count)} games`
-    : (reviews.count ? "rebuild needed" : "no games yet");
+      ? `最新 · ${numberLabel(meta.deck_count)} 份牌表`
+      : `已过期 · 请刷新`;
   const backupDetail = backups.count
-    ? `${numberLabel(backups.count)} · ${relativeTimeLabel(backups.latest_created_at) || "saved"}`
-    : "none";
+    ? `${numberLabel(backups.count)} · ${relativeTimeLabel(backups.latest_created_at) || "已保存"}`
+    : "无";
 
   els.setupStatus.innerHTML = [
-    statusSidebarRow({label: "Logs", status: logs.status || "unknown", detail: logDetail}),
-    statusSidebarRow({label: "Reviews", status: reviews.status || "warn", detail: reviewDetail}),
-    statusSidebarRow({label: "Meta", status: meta.status || "missing", detail: metaDetail}),
-    statusSidebarRow({label: "Removal", status: removal.status || "missing", detail: removalDetail}),
-    statusSidebarRow({label: "Backups", status: backups.status || "warn", detail: backupDetail}),
+    statusSidebarRow({label: "日志", status: logs.status || "unknown", detail: logDetail}),
+    statusSidebarRow({label: t("nav.review"), status: reviews.status || "warn", detail: reviewDetail}),
+    statusSidebarRow({label: "环境", status: meta.status || "missing", detail: metaDetail}),
+    statusSidebarRow({label: "备份", status: backups.status || "warn", detail: backupDetail}),
   ].join("");
   renderSettingsReadiness();
 }
@@ -4362,11 +4225,11 @@ function relativeTimeLabel(value) {
   }
   if (Number.isNaN(date.getTime())) return "";
   const deltaSec = Math.round((Date.now() - date.getTime()) / 1000);
-  if (deltaSec < 60) return "just now";
-  if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
-  if (deltaSec < 86400) return `${Math.floor(deltaSec / 3600)}h ago`;
-  if (deltaSec < 86400 * 7) return `${Math.floor(deltaSec / 86400)}d ago`;
-  return date.toLocaleDateString();
+  if (deltaSec < 60) return "刚刚";
+  if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)} 分钟前`;
+  if (deltaSec < 86400) return `${Math.floor(deltaSec / 3600)} 小时前`;
+  if (deltaSec < 86400 * 7) return `${Math.floor(deltaSec / 86400)} 天前`;
+  return date.toLocaleDateString(translations.locale);
 }
 
 async function refreshSidebarStatus() {
@@ -4390,7 +4253,7 @@ async function loadReadiness() {
       renderSetupStatus(state.setup);
     }
   } catch (error) {
-    els.settingsReadiness.innerHTML = `<div class="error">Readiness check failed: ${escapeHtml(error.message)}</div>`;
+    els.settingsReadiness.innerHTML = `<div class="error">本地环境检查失败： ${escapeHtml(error.message)}</div>`;
     return;
   }
   renderSettingsReadiness();
@@ -4400,16 +4263,16 @@ function renderSettingsReadiness() {
   if (!els.settingsReadiness) return;
   const payload = state.readiness;
   if (!payload) {
-    els.settingsReadiness.innerHTML = '<div class="empty">Loading local readiness...</div>';
+    els.settingsReadiness.innerHTML = '<div class="empty">正在检查本地环境…</div>';
     return;
   }
   const items = payload.items || [];
   els.settingsReadiness.innerHTML = `
     <div class="readiness-list">
       ${items.map((item) => readinessRow({
-        label: item.label || item.id || "Check",
+        label: item.label || item.id || "检查项",
         state: item.status || "unknown",
-        value: item.status || "unknown",
+        value: labelZh(item.status || "unknown"),
         detail: item.detail || "",
       })).join("")}
     </div>
@@ -4449,15 +4312,15 @@ function renderSeasonBackups() {
   const backups = payload.backups || [];
   const count = Number(summary.backup_count || backups.length || 0);
   const sizeLabel = formatByteSize(summary.total_zip_size_bytes || 0);
-  const latest = summary.latest_created_at || (backups[0] && backups[0].created_at) || "none";
+  const latest = summary.latest_created_at || (backups[0] && backups[0].created_at) || "无";
   els.seasonBackupSummary.classList.toggle("empty", count === 0);
   if (!count) {
-    els.seasonBackupSummary.innerHTML = "No backups yet.";
+    els.seasonBackupSummary.innerHTML = "暂无备份。";
   } else {
     els.seasonBackupSummary.innerHTML = `
-      <strong>${count} backup(s)</strong>
-      <span>${escapeHtml(sizeLabel)} total</span>
-      <small>Latest: ${escapeHtml(String(latest))}</small>
+      <strong>${count} 份备份</strong>
+      <span>${escapeHtml(sizeLabel)} 合计</span>
+      <small>最近： ${escapeHtml(String(latest))}</small>
     `;
   }
   if (!backups.length) {
@@ -4466,19 +4329,19 @@ function renderSeasonBackups() {
   }
   els.seasonBackupList.innerHTML = backups.map((backup) => {
     const sizeText = formatByteSize(backup.zip_size_bytes || 0);
-    const fileText = backup.file_count != null ? `${backup.file_count} file(s)` : "snapshot";
+    const fileText = backup.file_count != null ? `${backup.file_count} 个文件` : t("review.snapshot");
     const detail = [
-      backup.created_at || "unknown time",
+      backup.created_at || "时间未知",
       humanizeBackupReason(backup.reason),
       sizeText,
       fileText,
     ].filter(Boolean).join(" · ");
     return `
       <div class="readiness-row" data-backup-id="${escapeHtml(backup.id || "")}">
-        <span>${escapeHtml(backup.id || "backup")}</span>
+        <span>${escapeHtml(backup.id || "备份")}</span>
         <div class="settings-inline-actions">
-          <button type="button" class="secondary season-backup-import" data-backup-id="${escapeHtml(backup.id || "")}">Import</button>
-          <button type="button" class="secondary season-backup-delete" data-backup-id="${escapeHtml(backup.id || "")}">Delete</button>
+          <button type="button" class="secondary season-backup-import" data-backup-id="${escapeHtml(backup.id || "")}">还原</button>
+          <button type="button" class="secondary season-backup-delete" data-backup-id="${escapeHtml(backup.id || "")}">删除</button>
         </div>
         <small>${escapeHtml(detail)}</small>
       </div>
@@ -4494,10 +4357,10 @@ function renderSeasonBackups() {
 
 function humanizeBackupReason(reason) {
   const value = String(reason || "").trim();
-  if (!value) return "backup";
-  if (value === "manual_backup_from_settings") return "manual backup";
-  if (value === "manual_season_reset_from_settings") return "manual season reset";
-  if (value === "seasonal_rank_reset_confirmed_by_user") return "season reset";
+  if (!value) return "备份";
+  if (value === "manual_backup_from_settings") return "手动备份";
+  if (value === "manual_season_reset_from_settings") return "手动重置赛季";
+  if (value === "seasonal_rank_reset_confirmed_by_user") return t("settings.reset_season");
   return value.replace(/_/g, " ");
 }
 
@@ -4519,7 +4382,7 @@ async function loadSeasonBackups() {
   } catch (error) {
     if (els.seasonBackupSummary) {
       els.seasonBackupSummary.classList.add("empty");
-      els.seasonBackupSummary.textContent = `Could not load backups: ${error.message}`;
+      els.seasonBackupSummary.textContent = `无法加载备份： ${error.message}`;
     }
     if (els.seasonBackupList) {
       els.seasonBackupList.innerHTML = "";
@@ -4531,16 +4394,16 @@ async function loadSeasonBackups() {
 async function createSeasonBackup() {
   if (!els.createSeasonBackupButton) return;
   els.createSeasonBackupButton.disabled = true;
-  setSeasonBackupStatus("Creating backup...");
+  setSeasonBackupStatus("正在创建备份…");
   try {
     const payload = await api("/api/backups", {
       method: "POST",
-      body: JSON.stringify({note: "Manual backup from Settings"}),
+      body: JSON.stringify({note: "从设置手动备份"}),
     });
     state.seasonBackups = payload;
     renderSeasonBackups();
     const backupId = payload.backup?.id || payload.summary?.latest_id || "backup";
-    setSeasonBackupStatus(`Backup created: ${backupId}`);
+    setSeasonBackupStatus(`已创建备份： ${backupId}`);
     await refreshSidebarStatus();
   } catch (error) {
     setSeasonBackupStatus(error.message, true);
@@ -4553,48 +4416,47 @@ async function importSeasonBackup(backupId) {
   const backups = state.seasonBackups?.backups || [];
   const targetId = backupId || state.seasonBackups?.summary?.latest_id || (backups[0] && backups[0].id);
   if (!targetId) {
-    setSeasonBackupStatus("No backups available to import.");
+    setSeasonBackupStatus("暂无可还原的备份。");
     return;
   }
   const confirmed = window.confirm(
     [
-      `Import backup "${targetId}"?`,
+      `还原备份「${targetId}"?`,
       "",
-      "This replaces current app data (reviews, games, raw logs, exports, Removal analytics, meta) and the card DB cache with the snapshot from that backup.",
-      "Existing backups in .data/backups stay. This cannot be undone unless you have another backup.",
+      "将用此备份覆盖当前复盘、对局、原始日志、导出文件、环境数据和卡库缓存。",
+      ".data/backups 中已有的备份会保留。此操作只能通过其他备份撤销。",
     ].join("\n")
   );
   if (!confirmed) return;
-  const doubleConfirm = window.confirm("Replace current app data with the selected backup?");
+  const doubleConfirm = window.confirm("确定用选中的备份替换当前应用数据吗？");
   if (!doubleConfirm) return;
   if (els.createSeasonBackupButton) els.createSeasonBackupButton.disabled = true;
   if (els.clearSeasonBackupsButton) els.clearSeasonBackupsButton.disabled = true;
   if (els.manualSeasonResetButton) els.manualSeasonResetButton.disabled = true;
-  setSeasonBackupStatus(`Importing backup ${targetId}...`);
+  setSeasonBackupStatus(`正在还原备份 ${targetId}...`);
   try {
     const payload = await api("/api/backups", {
       method: "POST",
       body: JSON.stringify({action: "import", backup_id: targetId, confirm: true}),
     });
     state.seasonBackups = payload;
+    state.aiAnalyses.clear();
     state.importId = null;
     state.games = [];
     state.selectedGame = null;
     state.selectedTimelineEventKey = null;
-    state.removal = null;
     renderSeasonBackups();
     renderGames();
-    clearGameViews("Backup imported. Pick a saved review or import Arena logs.");
+    clearGameViews("备份已还原。请选择一条复盘记录，或导入 Arena 日志。");
     if (els.importMeta) {
-      els.importMeta.textContent = `Imported backup ${targetId}.`;
+      els.importMeta.textContent = `已还原备份 ${targetId}.`;
     }
     await loadSavedReviews();
     await loadMeta();
     await loadReadiness();
-    await loadRemoval();
     await refreshSidebarStatus();
-    const restored = `${payload.restored_data_files || 0} data file(s), ${payload.restored_cache_files || 0} cache file(s)`;
-    setSeasonBackupStatus(`Imported backup ${targetId} (${restored}).`);
+    const restored = `${payload.restored_data_files || 0} 个数据文件， ${payload.restored_cache_files || 0} 个缓存文件`;
+    setSeasonBackupStatus(`已还原备份 ${targetId} (${restored}).`);
   } catch (error) {
     setSeasonBackupStatus(error.message, true);
   } finally {
@@ -4606,9 +4468,9 @@ async function importSeasonBackup(backupId) {
 
 async function deleteSeasonBackup(backupId) {
   if (!backupId) return;
-  const confirmed = window.confirm(`Delete backup "${backupId}"? This cannot be undone.`);
+  const confirmed = window.confirm(`删除备份「${backupId}」？此操作无法撤销。`);
   if (!confirmed) return;
-  setSeasonBackupStatus(`Deleting backup ${backupId}...`);
+  setSeasonBackupStatus(`正在删除备份 ${backupId}...`);
   try {
     const payload = await api("/api/backups", {
       method: "DELETE",
@@ -4616,7 +4478,7 @@ async function deleteSeasonBackup(backupId) {
     });
     state.seasonBackups = payload;
     renderSeasonBackups();
-    setSeasonBackupStatus(`Deleted backup ${backupId}.`);
+    setSeasonBackupStatus(`已删除备份 ${backupId}.`);
   } catch (error) {
     setSeasonBackupStatus(error.message, true);
   }
@@ -4626,15 +4488,15 @@ async function clearAllSeasonBackups() {
   if (!els.clearSeasonBackupsButton) return;
   const count = Number(state.seasonBackups?.summary?.backup_count || state.seasonBackups?.backups?.length || 0);
   if (!count) {
-    setSeasonBackupStatus("No backups to clear.");
+    setSeasonBackupStatus("暂无可清空的备份。");
     return;
   }
   const confirmed = window.confirm(
-    `Delete all ${count} backup(s)? This only removes folders under .data/backups and cannot be undone.`
+    `删除全部 ${count} 份备份？这会删除 .data/backups 下的备份目录，且无法撤销。`
   );
   if (!confirmed) return;
   els.clearSeasonBackupsButton.disabled = true;
-  setSeasonBackupStatus("Clearing all backups...");
+  setSeasonBackupStatus("正在清空备份…");
   try {
     const payload = await api("/api/backups", {
       method: "DELETE",
@@ -4642,7 +4504,7 @@ async function clearAllSeasonBackups() {
     });
     state.seasonBackups = payload;
     renderSeasonBackups();
-    setSeasonBackupStatus("All backups cleared.");
+    setSeasonBackupStatus("已清空备份。");
   } catch (error) {
     setSeasonBackupStatus(error.message, true);
   } finally {
@@ -4654,28 +4516,29 @@ async function runManualSeasonReset() {
   if (!els.manualSeasonResetButton) return;
   const confirmed = window.confirm(
     [
-      "Start seasonal reset?",
+      "开始赛季重置吗？",
       "",
-      "This will:",
-      "1. Create a backup (appears in the list below — use Import to undo)",
-      "2. Clear reviews, archives, exports, replay artifacts, and Removal analytics",
-      "3. Refresh Untapped BO1 Standard meta",
+      "将执行以下操作：",
+      "1. 创建备份（可在下方列表中还原）",
+      "2. 清理复盘、归档、导出文件、回放",
+      "3. 刷新 Untapped 标准 BO1 环境",
       "",
-      "Card database, app settings, and backup folders stay.",
+      "卡库、应用设置和备份目录会保留。",
     ].join("\n")
   );
   if (!confirmed) return;
-  const doubleConfirm = window.confirm("Clear season history now? You can restore later with Import on the backup row.");
+  const doubleConfirm = window.confirm("确定清理本赛季的历史吗？之后可以从备份列表还原。");
   if (!doubleConfirm) return;
   els.manualSeasonResetButton.disabled = true;
   if (els.createSeasonBackupButton) els.createSeasonBackupButton.disabled = true;
   if (els.clearSeasonBackupsButton) els.clearSeasonBackupsButton.disabled = true;
-  setSeasonBackupStatus("Running seasonal reset: creating backup, clearing history, refreshing Untapped meta...");
+  setSeasonBackupStatus("正在重置赛季，依次备份、清理历史并刷新 Untapped 环境…");
   try {
     const payload = await api("/api/season-reset", {
       method: "POST",
       body: JSON.stringify({confirm: true}),
     });
+    state.aiAnalyses.clear();
     state.seasonBackups = payload;
     state.importId = null;
     state.games = [];
@@ -4683,9 +4546,9 @@ async function runManualSeasonReset() {
     state.selectedTimelineEventKey = null;
     renderSeasonBackups();
     renderGames();
-    clearGameViews("Seasonal reset complete. Import Arena logs to start the new season.");
+    clearGameViews("赛季重置完成。导入 Arena 日志即可开始新赛季。");
     if (els.importMeta) {
-      els.importMeta.textContent = "Seasonal reset complete. Import Arena logs to start the new season.";
+      els.importMeta.textContent = "赛季重置完成。导入 Arena 日志即可开始新赛季。";
     }
     const metaPayload = payload.meta || payload.season_reset?.meta_refresh?.meta;
     if (metaPayload) {
@@ -4701,12 +4564,12 @@ async function runManualSeasonReset() {
     const backupId = payload.season_reset?.backup?.id || payload.backup?.id || "backup";
     const metaRefresh = payload.season_reset?.meta_refresh || {};
     const metaNote = metaRefresh.status === "refreshed"
-      ? " Untapped meta refreshed."
+      ? " 已刷新 Untapped 环境。"
       : metaRefresh.status === "error"
-        ? ` Untapped meta refresh failed: ${metaRefresh.message || "unknown error"}`
+        ? ` Untapped 环境刷新失败： ${metaRefresh.message || "未知错误"}`
         : "";
     setSeasonBackupStatus(
-      `Seasonal reset complete. Backup ${backupId}. Cleared ${cleared.imports || 0} review(s), ${cleared.games || 0} game(s).${metaNote}`
+      `赛季已重置。备份 ${backupId}. Cleared ${cleared.imports || 0} 条复盘、 ${cleared.games || 0} 局对局。${metaNote}`
     );
   } catch (error) {
     setSeasonBackupStatus(error.message, true);
@@ -4717,56 +4580,114 @@ async function runManualSeasonReset() {
   }
 }
 
-function renderDashboardSummary() {
-  if (!els.dashboardSummary) return;
-  const reviews = state.savedReviews || [];
-  const reviewCount = reviews.length;
-  const gameCount = sumBy(reviews, "game_count");
-  const recentReviews = reviews.slice(0, 4);
-  els.dashboardSummary.innerHTML = `
-    <div class="dashboard-metrics">
-      ${dashboardMetric("Saved reviews", `${reviewCount}`, `${gameCount} game(s) imported`)}
-    </div>
-    <div class="dashboard-recent">
-      <div class="pane-title">Recent reviews</div>
-      ${recentReviews.length ? recentReviews.map((review) => `
-        <button type="button" class="dashboard-review" data-import-id="${escapeHtml(review.import_id)}">
-          <strong>${escapeHtml(review.created_at || review.import_id)}</strong>
-          <span>${review.game_count || 0} game(s)</span>
-          <small>${escapeHtml(review.source_path || "")}</small>
-        </button>
-      `).join("") : '<div class="empty">No saved reviews yet. Import your Arena logs to begin.</div>'}
-    </div>
-  `;
-  for (const button of els.dashboardSummary.querySelectorAll(".dashboard-review")) {
-    button.addEventListener("click", () => loadSavedReview(button.dataset.importId));
+const matchPageSize = 40;
+let matchOffset = 0;
+let matchListRequest = 0;
+let matchSearchTimer;
+const matchTimeFormatter = new Intl.DateTimeFormat(translations.locale, {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
+async function loadMatchList(offset = matchOffset) {
+  const request = ++matchListRequest;
+  const query = els.matchSearch.value.trim();
+  const normalizedQuery = query.replace(/^(\d{4})\/(\d{2})\/(\d{2})/, "$1-$2-$3");
+  const params = new URLSearchParams({q: normalizedQuery, limit: matchPageSize, offset});
+  try {
+    const payload = await api(`/api/library?${params}`);
+    if (request !== matchListRequest) return false;
+    if (offset && !payload.games.length) {
+      return loadMatchList(Math.max(0, Math.ceil(payload.total / matchPageSize) - 1) * matchPageSize);
+    }
+    matchOffset = offset;
+    renderMatchList(payload, query);
+    return true;
+  } catch (error) {
+    if (request === matchListRequest) {
+      els.matchList.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
+      els.matchPagination.hidden = true;
+    }
+    return false;
   }
 }
 
-function dashboardMetric(label, value, detail) {
-  return `
-    <div class="dashboard-metric">
-      <span>${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value)}</strong>
-      <small>${escapeHtml(detail || "")}</small>
-    </div>
-  `;
+function renderMatchList({games, total, has_more}, query) {
+  els.matchList.innerHTML = games.length ? games.map((game) => {
+    const timestamp = game.played_at
+      ? `<time datetime="${escapeHtml(game.played_at)}">${escapeHtml(matchTimeFormatter.format(new Date(game.played_at)))}</time>`
+      : escapeHtml(t("matches.unknown_time"));
+    const queue = queueLabel({...game, ranked_bo1_standard_candidate: game.ranked_bo1_standard});
+    return `
+      <button type="button" class="match-row" data-import-id="${escapeHtml(game.import_id)}" data-game-index="${escapeHtml(game.game_index)}">
+        <strong class="match-time">${timestamp}</strong>
+        <span class="match-queue">${escapeHtml(queue)}</span>
+        <span class="match-result ${classToken(game.result)}">${escapeHtml(labelZh(game.result))}</span>
+        <span class="match-turns">${escapeHtml(turnLabel(game.max_turn))}</span>
+        <span class="match-arrow" aria-hidden="true">›</span>
+      </button>`;
+  }).join("") : `<div class="empty">${escapeHtml(t(query ? "matches.no_results" : "matches.empty"))}</div>`;
+  els.matchPagination.hidden = !matchOffset && !has_more;
+  els.matchPrevious.disabled = matchOffset === 0;
+  els.matchNext.disabled = !has_more;
+  els.matchPage.textContent = t("matches.page", {
+    first: matchOffset + 1, last: matchOffset + games.length, total,
+  });
 }
 
-function sumBy(items, key) {
-  return (items || []).reduce((total, item) => total + Number(item?.[key] || 0), 0);
-}
+els.matchList.addEventListener("click", (event) => {
+  const row = event.target.closest(".match-row");
+  if (row) selectGame(row.dataset.gameIndex, {importId: row.dataset.importId, openReview: true});
+});
+els.matchSearch.addEventListener("input", () => {
+  window.clearTimeout(matchSearchTimer);
+  matchListRequest++;
+  matchSearchTimer = window.setTimeout(() => loadMatchList(0), 180);
+});
+els.matchPrevious.addEventListener("click", () => loadMatchList(Math.max(0, matchOffset - matchPageSize)));
+els.matchNext.addEventListener("click", () => loadMatchList(matchOffset + matchPageSize));
+els.logHistory.addEventListener("toggle", () => {
+  if (els.logHistory.open) loadLogHistory();
+});
 
-async function loadSavedReviews() {
+async function loadLogHistory() {
   try {
     const payload = await api("/api/reviews");
     state.savedReviews = payload.reviews;
     renderSavedReviews();
-    renderDashboardSummary();
-    renderSettingsReadiness();
-    await refreshSidebarStatus();
   } catch (error) {
     els.savedList.innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+async function loadSavedReviews(offset) {
+  const loaded = await loadMatchList(offset);
+  if (els.logHistory.open) await loadLogHistory();
+  await refreshSidebarStatus();
+  return loaded;
+}
+
+let liveImportRevision = 0;
+
+async function pollLiveImport() {
+  if (!els.liveImportStatus) return;
+  try {
+    const payload = await api("/api/live-import");
+    const messages = {
+      watching: payload.revision ? "import.live_saved" : "import.live_watching",
+      waiting: "import.live_waiting",
+      retrying: "import.live_retrying",
+      inactive: "import.live_unavailable",
+    };
+    const label = t(messages[payload.status] || "import.live_unavailable");
+    if (els.liveImportStatus.textContent !== label) els.liveImportStatus.textContent = label;
+    if (payload.revision !== liveImportRevision && await loadSavedReviews()) {
+      liveImportRevision = payload.revision;
+    }
+  } catch (_error) {
+    els.liveImportStatus.textContent = t("import.live_unavailable");
+  } finally {
+    window.setTimeout(pollLiveImport, 3000);
   }
 }
 
@@ -4795,7 +4716,7 @@ async function loadMeta() {
 function renderMetaSummary(snapshot) {
   const status = state.meta.status || {};
   if (!snapshot) {
-    els.metaSummary.innerHTML = '<div class="empty">No BO1 Standard meta snapshot yet. Paste or refresh a meta source before relying on matchup context.</div>';
+    els.metaSummary.innerHTML = '<div class="empty">暂无标准 BO1 环境快照。刷新或粘贴环境数据后即可查看对局参考。</div>';
     renderSettingsReadiness();
     return;
   }
@@ -4806,13 +4727,13 @@ function renderMetaSummary(snapshot) {
   const archetypeCount = totals.archetype_count ?? quality.archetype_count ?? snapshot.summary?.archetype_count ?? 0;
   const decodedDeckCount = totals.decoded_deck_count ?? quality.decoded_deck_count ?? 0;
   els.metaSummary.innerHTML = `
-    <strong>${escapeHtml(snapshot.source_name || "Meta source")}</strong>
-    <span>${escapeHtml(snapshot.captured_at || "unknown capture time")}</span>
-    <span>${deckCount} deck variant(s), ${archetypeCount} archetype(s), ${decodedDeckCount} decoded deck(s), ${status.stale ? "refresh recommended" : "fresh"}</span>
-    ${snapshot.source_url ? `<small>Source: ${escapeHtml(snapshot.source_url)}</small>` : ""}
-    ${sourceVersion ? `<small>Version: ${escapeHtml(sourceVersion)}</small>` : ""}
-    ${status.expires_at ? `<small>Expires: ${escapeHtml(status.expires_at)}</small>` : ""}
-    ${status.invalid ? `<div class="error">${escapeHtml((quality.errors || []).join(" ") || "Meta snapshot is not usable.")}</div>` : ""}
+    <strong>${escapeHtml(snapshot.source_name || "环境数据来源")}</strong>
+    <span>${escapeHtml(snapshot.captured_at || "采集时间未知")}</span>
+    <span>${deckCount} 个牌表变体，${archetypeCount} 种套牌类型，${decodedDeckCount} 份已解码牌表， ${status.stale ? "建议刷新" : "最新"}</span>
+    ${snapshot.source_url ? `<small>来源： ${escapeHtml(snapshot.source_url)}</small>` : ""}
+    ${sourceVersion ? `<small>版本： ${escapeHtml(sourceVersion)}</small>` : ""}
+    ${status.expires_at ? `<small>到期： ${escapeHtml(status.expires_at)}</small>` : ""}
+    ${status.invalid ? `<div class="error">${escapeHtml((quality.errors || []).map(labelZh).join(" ") || "环境快照不可用。")}</div>` : ""}
     ${metaDiagnosticsBlock(snapshot.summary?.parse_diagnostics)}
     ${renderMetaArchetypes(snapshot.summary?.top_archetypes || snapshot.summary?.tier_list || [])}
     ${renderMetaDecklists(snapshot.decklists || [])}
@@ -4824,18 +4745,18 @@ function metaDiagnosticsBlock(diagnostics) {
   if (!diagnostics) return "";
   const warnings = diagnostics.warnings || [];
   const fields = [
-    diagnostics.source ? `source: ${diagnostics.source}` : `${diagnostics.line_count || 0} source line(s)`,
-    diagnostics.schema_version ? `schema: ${diagnostics.schema_version}` : `${diagnostics.json_payload_count || 0} JSON payload(s)`,
-    diagnostics.raw_archetype_count != null ? `${diagnostics.raw_archetype_count} raw archetype(s)` : `${diagnostics.metadata_line_count || 0} metadata line(s)`,
-    diagnostics.raw_deck_count != null ? `${diagnostics.raw_deck_count} raw deck variant(s)` : `${diagnostics.line_deck_count || 0} row deck(s)`,
-    diagnostics.decoded_deck_count != null ? `${diagnostics.decoded_deck_count} decoded deck(s)` : `${diagnostics.json_deck_count || 0} JSON deck(s)`,
-    diagnostics.card_title_count != null ? `${diagnostics.card_title_count} card title(s)` : `${diagnostics.ignored_line_count || 0} ignored line(s)`,
+    diagnostics.source ? `来源： ${diagnostics.source}` : `${diagnostics.line_count || 0} 行源数据`,
+    diagnostics.schema_version ? `格式： ${diagnostics.schema_version}` : `${diagnostics.json_payload_count || 0} 份 JSON 数据`,
+    diagnostics.raw_archetype_count != null ? `${diagnostics.raw_archetype_count} 种原始套牌类型` : `${diagnostics.metadata_line_count || 0} 行元数据`,
+    diagnostics.raw_deck_count != null ? `${diagnostics.raw_deck_count} 个原始牌表变体` : `${diagnostics.line_deck_count || 0} 份行格式牌表`,
+    diagnostics.decoded_deck_count != null ? `${diagnostics.decoded_deck_count} 份已解码牌表` : `${diagnostics.json_deck_count || 0} 份 JSON 牌表`,
+    diagnostics.card_title_count != null ? `${diagnostics.card_title_count} 个卡名` : `${diagnostics.ignored_line_count || 0} 行已忽略内容`,
   ];
   return `
     <details class="meta-diagnostics">
-      <summary>Meta import diagnostics</summary>
+      <summary>环境导入诊断</summary>
       <small>${fields.map((item) => escapeHtml(item)).join(" | ")}</small>
-      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">No meta import warnings.</p>'}
+      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(labelZh(item))}</li>`).join("")}</ul>` : '<p class="muted">环境导入无警告。</p>'}
     </details>
   `;
 }
@@ -4845,7 +4766,7 @@ function renderMetaArchetypes(archetypes) {
   if (!rows.length) return "";
   return `
     <details class="meta-decklists">
-      <summary>Top archetypes</summary>
+      <summary>主流套牌类型</summary>
       ${rows.map((archetype) => {
         const keyCards = Array.isArray(archetype.key_cards) ? archetype.key_cards.slice(0, 5) : [];
         const keyNames = keyCards
@@ -4853,8 +4774,8 @@ function renderMetaArchetypes(archetypes) {
           .filter(Boolean);
         return `
           <article class="meta-decklist">
-            <strong>#${escapeHtml(archetype.rank || "?")} ${escapeHtml(archetype.name || "Unknown archetype")}</strong>
-            <small>${archetype.tier ? `Tier: ${escapeHtml(archetype.tier)} | ` : ""}${archetype.winrate != null ? `Win rate: ${escapeHtml(archetype.winrate)}% | ` : ""}${archetype.winrate_lower_bound != null ? `Confidence floor: ${escapeHtml(archetype.winrate_lower_bound)}% | ` : ""}${archetype.metagame_share != null ? `Share: ${escapeHtml(archetype.metagame_share)}% | ` : ""}${archetype.matches != null ? `${escapeHtml(archetype.matches)} matches` : ""}</small>
+            <strong>#${escapeHtml(archetype.rank || "?")} ${escapeHtml(archetype.name || "未知套牌类型")}</strong>
+            <small>${archetype.tier ? `梯队： ${escapeHtml(archetype.tier)} | ` : ""}${archetype.winrate != null ? `胜率： ${escapeHtml(archetype.winrate)}% | ` : ""}${archetype.winrate_lower_bound != null ? `胜率置信下限： ${escapeHtml(archetype.winrate_lower_bound)}% | ` : ""}${archetype.metagame_share != null ? `占比： ${escapeHtml(archetype.metagame_share)}% | ` : ""}${archetype.matches != null ? `${escapeHtml(archetype.matches)} 场对局` : ""}</small>
             ${keyNames.length ? `<p>${keyNames.map((name) => escapeHtml(name)).join(", ")}</p>` : ""}
           </article>
         `;
@@ -4866,11 +4787,11 @@ function renderMetaArchetypes(archetypes) {
 function renderMetaDecklists(decklists) {
   const rows = decklists.slice(0, 8);
   if (!rows.length) {
-    return '<p class="muted">No decklists are attached to this meta snapshot.</p>';
+    return '<p class="muted">此环境快照没有附带牌表。</p>';
   }
   return `
     <details class="meta-decklists">
-      <summary>Representative deck variants</summary>
+      <summary>代表性牌表</summary>
       ${rows.map((deck) => {
         const cardSource = Array.isArray(deck.cards)
           ? deck.cards
@@ -4881,8 +4802,8 @@ function renderMetaDecklists(decklists) {
           .filter(Boolean);
         return `
           <article class="meta-decklist">
-            <strong>${escapeHtml(deck.name || deck.archetype || "Unknown archetype")}</strong>
-            <small>${deck.metagame_share != null ? `Share: ${escapeHtml(deck.metagame_share)}% | ` : ""}${deck.meta_share != null ? `Meta share: ${escapeHtml(deck.meta_share)} | ` : ""}${deck.winrate != null ? `Win rate: ${escapeHtml(deck.winrate)}% | ` : ""}${deck.winrate_lower_bound != null ? `Confidence floor: ${escapeHtml(deck.winrate_lower_bound)}% | ` : ""}${deck.matches != null ? `${escapeHtml(deck.matches)} matches | ` : ""}${escapeHtml(deck.source || deck.source_name || "")}</small>
+            <strong>${escapeHtml(deck.name || deck.archetype || "未知套牌类型")}</strong>
+            <small>${deck.metagame_share != null ? `占比： ${escapeHtml(deck.metagame_share)}% | ` : ""}${deck.meta_share != null ? `环境占比： ${escapeHtml(deck.meta_share)} | ` : ""}${deck.winrate != null ? `胜率： ${escapeHtml(deck.winrate)}% | ` : ""}${deck.winrate_lower_bound != null ? `胜率置信下限： ${escapeHtml(deck.winrate_lower_bound)}% | ` : ""}${deck.matches != null ? `${escapeHtml(deck.matches)} 场对局 | ` : ""}${escapeHtml(deck.source || deck.source_name || "")}</small>
             ${cardNames.length ? `<p>${cardNames.map((name) => escapeHtml(name)).join(", ")}</p>` : ""}
           </article>
         `;
@@ -4891,571 +4812,14 @@ function renderMetaDecklists(decklists) {
   `;
 }
 
-function removalQueryParams() {
-  const params = new URLSearchParams();
-  if (els.removalSearch?.value) params.set("q", els.removalSearch.value.trim());
-  if (els.removalGroupFilter?.value) params.set("group", els.removalGroupFilter.value);
-  params.set("mode", state.removalGraphMode || "plays");
-  params.set("limit", "250");
-  return params;
-}
-
-async function loadRemoval() {
-  if (!els.removalCardTable) return;
-  try {
-    const params = removalQueryParams();
-    const payload = await api(`/api/removal?${params.toString()}`);
-    state.removal = payload;
-    renderRemoval(payload);
-    await refreshSidebarStatus();
-  } catch (error) {
-    els.removalStatus.innerHTML = `<span class="error">Removal analytics failed: ${escapeHtml(error.message)}</span>`;
-  }
-}
-
-function showRemovalProgress() {
-  if (!els.removalProgress) return;
-  els.removalProgress.hidden = false;
-  els.removalProgress.classList.remove("error");
-}
-
-function hideRemovalProgress() {
-  if (!els.removalProgress) return;
-  els.removalProgress.hidden = true;
-  els.removalProgress.classList.remove("error");
-}
-
-function setRemovalProgress(percent, title, detail, tone = "") {
-  if (!els.removalProgress || !els.removalProgressBar) return;
-  const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
-  showRemovalProgress();
-  els.removalProgress.classList.toggle("error", tone === "error");
-  els.removalProgressTitle.textContent = title;
-  els.removalProgressPercent.textContent = `${value}%`;
-  els.removalProgressTrack.setAttribute("aria-valuenow", String(value));
-  els.removalProgressBar.style.width = `${value}%`;
-  els.removalProgressDetail.textContent = detail;
-}
-
-function stopRemovalProgressDrift() {
-  for (const timer of state.removalProgressTimers) {
-    window.clearTimeout(timer);
-  }
-  state.removalProgressTimers = [];
-}
-
-function startRemovalProgressDrift() {
-  stopRemovalProgressDrift();
-  const steps = [
-    [300, 12, "Reading stored games"],
-    [900, 28, "Classifying removal cards"],
-    [1700, 48, "Merging Untapped replay evidence"],
-    [2800, 68, "Adding Untapped meta context"],
-    [4300, 84, "Caching analytics"],
-  ];
-  state.removalProgressTimers = steps.map(([ms, percent, title]) => window.setTimeout(() => {
-    setRemovalProgress(percent, title, "Processing local logs, replay artifacts, and meta snapshots.");
-  }, ms));
-}
-
-async function refreshRemoval() {
-  if (!els.removalRebuildButton) return;
-  state.removalBusy = true;
-  els.removalRebuildButton.disabled = true;
-  els.removalRebuildButton.textContent = "Refreshing...";
-  let metaWarning = "";
-  setRemovalProgress(5, "Refreshing Untapped", "Downloading the latest BO1 Standard meta snapshot.");
-  try {
-    const metaPayload = await api("/api/meta", {
-      method: "POST",
-      body: JSON.stringify({refresh_default: true}),
-    });
-    state.meta = metaPayload;
-    renderMetaSummary(metaPayload.snapshot);
-  } catch (error) {
-    metaWarning = error.message;
-  }
-
-  setRemovalProgress(
-    34,
-    "Rebuilding local logs",
-    metaWarning
-      ? "Untapped refresh failed; rebuilding with the existing meta snapshot."
-      : "Reading stored games and attached replay evidence."
-  );
-  startRemovalProgressDrift();
-  try {
-    const payload = await api("/api/removal/rebuild", {
-      method: "POST",
-      body: JSON.stringify({force: true, include_untapped_meta: true, include_untapped_replays: true}),
-    });
-    stopRemovalProgressDrift();
-    setRemovalProgress(
-      100,
-      "Removal analytics ready",
-      metaWarning
-        ? `Updated local analytics. Untapped refresh failed: ${metaWarning}`
-        : "Updated Untapped meta and cached card, event, deck, and meta rows."
-    );
-    state.removal = payload;
-    renderRemoval(payload);
-    if (metaWarning) {
-      els.removalStatus.innerHTML += ` <small>Untapped refresh failed; rebuilt with existing meta: ${escapeHtml(metaWarning)}</small>`;
-    }
-    await refreshSidebarStatus();
-    await delay(250);
-    hideRemovalProgress();
-  } catch (error) {
-    stopRemovalProgressDrift();
-    setRemovalProgress(100, "Refresh failed", error.message, "error");
-  } finally {
-    state.removalBusy = false;
-    els.removalRebuildButton.disabled = false;
-    els.removalRebuildButton.textContent = "Refresh";
-  }
-}
-
-function renderRemoval(payload) {
-  const run = payload.run || {};
-  const cache = payload.cache || {};
-  const meta = payload.meta_status || {};
-  populateRemovalArchetypes(payload);
-  const cards = activeRemovalCards(payload);
-  els.removalStatus.innerHTML = cache.ready ? [
-    `Untapped: ${meta.stale ? "stale" : (meta.snapshot_id || meta.deck_count ? "ready" : "missing")}`,
-    run.game_count != null ? `Local games: ${numberLabel(run.game_count)}` : "",
-    run.created_at ? `Rebuilt: ${escapeHtml(run.created_at)}` : "",
-  ].filter(Boolean).map((item) => `<span>${item}</span>`).join(" ") : "Build removal analytics to populate Removal Radar.";
-  if (payload.warnings?.length) {
-    els.removalStatus.innerHTML += ` <small>${payload.warnings.map((item) => escapeHtml(item)).join(" ")}</small>`;
-  }
-  if (!cache.ready) {
-    renderRemovalThreatChart(payload, []);
-    renderRemovalTimingStrip([]);
-    renderRemovalTable([], false, 0);
-    return;
-  }
-  const timingCards = activeRemovalCards(payload, {includeTurnFilter: false});
-  renderRemovalThreatChart(payload, cards);
-  renderRemovalTimingStrip(timingCards);
-  renderRemovalTable(cards, true, cards.length);
-}
-
-function activeRemovalCards(payload, options = {}) {
-  // Timing strip passes includeTurnFilter:false so selecting a turn does not
-  // rebuild turn totals from only cards that match that turn.
-  const includeTurnFilter = options.includeTurnFilter !== false;
-  let cards = [...(payload.cards || [])];
-  if (state.removalGraphMode === "decks") {
-    cards = cards.filter((card) => Number(card.meta_deck_count || 0) > 0);
-  } else if (includeTurnFilter) {
-    // Chart/table: respect selected turn for play counts.
-    cards = cards.filter((card) => removalPlayCount(card) > 0);
-  } else {
-    // Timing baseline: always use total observed uses (not turn-scoped counts).
-    cards = cards.filter((card) => Number(card.uses || 0) > 0);
-  }
-  if (state.removalArchetype && state.removalArchetype !== "all") {
-    cards = cards.filter((card) => cardMatchesArchetype(card, state.removalArchetype));
-  }
-  if (includeTurnFilter && state.selectedRemovalTurn != null && state.removalGraphMode !== "decks") {
-    cards = cards.filter((card) => cardMatchesTurn(card, state.selectedRemovalTurn));
-  }
-  return sortRemovalCards(cards);
-}
-
-function sortRemovalCards(cards) {
-  const mode = state.removalGraphMode || "plays";
-  return [...cards].sort((a, b) => {
-    const diff = removalGraphValue(b, mode) - removalGraphValue(a, mode);
-    if (diff) return diff;
-    return String(a.name || "").localeCompare(String(b.name || ""));
-  });
-}
-
-function cardMatchesArchetype(card, archetype) {
-  return (card.top_meta_archetypes || []).some((row) => String(row.name || "") === archetype);
-}
-
-function cardMatchesTurn(card, turn) {
-  return playCountForTurn(card, turn) > 0;
-}
-
-function populateRemovalArchetypes(payload) {
-  if (!els.removalArchetypeFilter) return;
-  const options = (payload.top_archetypes || []).slice(0, 40);
-  const current = state.removalArchetype || els.removalArchetypeFilter.value || "all";
-  els.removalArchetypeFilter.innerHTML = [
-    '<option value="all">All archetypes</option>',
-    ...options.map((row) => `<option value="${escapeHtml(row.name)}">${escapeHtml(row.name)}</option>`),
-  ].join("");
-  els.removalArchetypeFilter.value = options.some((row) => row.name === current) ? current : "all";
-  state.removalArchetype = els.removalArchetypeFilter.value;
-}
-
-function renderRemovalThreatChart(payload, cards) {
-  if (!els.removalThreatChart) return;
-  const mode = state.removalGraphMode || "plays";
-  const rows = removalGraphRows(payload, cards).slice(0, removalGraphLimit());
-  if (els.removalGraphCount) els.removalGraphCount.textContent = removalGraphCountLabel(cards, mode);
-  if (!rows.length) {
-    els.removalThreatChart.innerHTML = '<div class="empty">No cards match the current Removal Radar filters.</div>';
-    return;
-  }
-  const max = Math.max(...rows.map((row) => removalGraphValue(row, mode)), 1);
-  els.removalThreatChart.innerHTML = rows.map((row) => {
-    const value = removalGraphValue(row, mode);
-    const width = Math.max(3, Math.round((value / max) * 100));
-    const archetypes = archetypeSummary(row);
-    return `
-      <button type="button" class="removal-threat-row" data-card-key="${escapeHtml(row.card_key)}" title="${escapeHtml(removalThreatTitle(row))}">
-        <span class="threat-card">
-          <strong>${escapeHtml(row.name || "Unknown card")}</strong>
-          <small>${escapeHtml(cardCostSummary(row))} | ${escapeHtml(groupLabel(row.group))}${archetypes ? ` | ${escapeHtml(archetypes)}` : ""}</small>
-        </span>
-        <span class="threat-track" aria-hidden="true"><span class="threat-fill ${classToken(row.group)}" style="width: ${width}%"></span></span>
-        <span class="threat-value">${escapeHtml(removalGraphLabel(row, mode))}</span>
-      </button>
-    `;
-  }).join("");
-  for (const row of els.removalThreatChart.querySelectorAll(".removal-threat-row")) {
-    row.addEventListener("click", () => selectRemovalCard(row.dataset.cardKey));
-  }
-}
-
-function removalGraphLimit() {
-  if (window.innerWidth <= 560) return 6;
-  if (window.innerWidth <= 920) return 10;
-  return 15;
-}
-
-function removalGraphRows(payload, cards) {
-  const barsByKey = new Map((payload.top_threat_bars || []).map((row) => [row.card_key, row]));
-  return sortRemovalCards(cards.map((card) => ({...card, ...(barsByKey.get(card.card_key) || {})})));
-}
-
-function removalGraphCountLabel(cards, mode) {
-  if (mode === "decks") {
-    const deckAppearances = cards.reduce((total, card) => total + Number(card.meta_deck_count || 0), 0);
-    return `${numberLabel(deckAppearances)} deck appearance(s)`;
-  }
-  const totalPlays = cards.reduce((total, card) => total + removalPlayCount(card), 0);
-  return `${numberLabel(totalPlays)} play(s)`;
-}
-
-function removalGraphValue(row, mode) {
-  if (mode === "decks") return Number(row.meta_deck_count || 0);
-  return removalPlayCount(row);
-}
-
-function removalGraphLabel(row, mode) {
-  if (mode === "decks") return `${numberLabel(row.meta_deck_count)} deck(s)`;
-  const plays = removalPlayCount(row);
-  return `${numberLabel(plays)} play(s)`;
-}
-
-function removalPlayCount(row) {
-  if (state.selectedRemovalTurn == null || state.removalGraphMode === "decks") {
-    return Number(row.uses || 0);
-  }
-  return playCountForTurn(row, state.selectedRemovalTurn);
-}
-
-function playCountForTurn(card, turn) {
-  const histogram = card.turn_histogram || [];
-  if (turn === "10plus") {
-    return histogram.reduce((total, row) => {
-      const rowTurn = Number(row.turn || 0);
-      return rowTurn >= 10 ? total + Number(row.uses || 0) : total;
-    }, 0);
-  }
-  const numericTurn = Number(turn || 0);
-  if (!numericTurn) return Number(card.uses || 0);
-  return histogram.reduce((total, row) => (
-    Number(row.turn || 0) === numericTurn ? total + Number(row.uses || 0) : total
-  ), 0);
-}
-
-function selectedRemovalTurnLabel() {
-  if (state.selectedRemovalTurn == null || state.removalGraphMode === "decks") return "";
-  return state.selectedRemovalTurn === "10plus" ? "T10+" : `T${state.selectedRemovalTurn}`;
-}
-
-function removalThreatTitle(row) {
-  const turnLabel = selectedRemovalTurnLabel();
-  const parts = [
-    `${row.name || "Unknown card"}`,
-    turnLabel ? `${turnLabel} plays: ${numberLabel(removalPlayCount(row))}` : `Plays: ${numberLabel(row.uses)}`,
-    turnLabel ? `Total plays: ${numberLabel(row.uses)}` : "",
-    `Decks: ${numberLabel(row.meta_deck_count)} deck(s)`,
-    row.observed_turn_range?.label ? `Turns: ${row.observed_turn_range.label}` : "",
-  ];
-  return parts.filter(Boolean).join(" | ");
-}
-
-function renderRemovalTimingStrip(cards) {
-  if (!els.removalTimingStrip) return;
-  const timingShell = els.removalTimingStrip.closest(".removal-filter-timing");
-  const showTiming = state.removalGraphMode !== "decks";
-  if (timingShell) timingShell.hidden = !showTiming;
-  if (!showTiming) {
-    els.removalTimingStrip.innerHTML = "";
-    return;
-  }
-  const buckets = buildRemovalTurnBuckets(cards);
-  if (!buckets.some((bucket) => bucket.uses > 0)) {
-    els.removalTimingStrip.innerHTML = '<div class="empty">No local turn data for the current filters.</div>';
-    return;
-  }
-  const max = Math.max(...buckets.map((bucket) => bucket.uses), 1);
-  els.removalTimingStrip.innerHTML = buckets.map((bucket) => {
-    const active = String(state.selectedRemovalTurn) === String(bucket.key) ? " active" : "";
-    const value = bucket.uses;
-    const intensity = Math.max(8, Math.round((value / max) * 100));
-    const disabled = value <= 0 ? " disabled" : "";
-    return `
-      <button type="button" class="turn-risk${active}" data-turn="${escapeHtml(bucket.key)}"${disabled}>
-        <strong>${escapeHtml(bucket.label)}</strong>
-        <span class="turn-risk-bar" style="height: ${intensity}%"></span>
-        <small>${numberLabel(bucket.uses)} seen</small>
-      </button>
-    `;
-  }).join("");
-  for (const button of els.removalTimingStrip.querySelectorAll(".turn-risk")) {
-    button.addEventListener("click", () => {
-      if (button.disabled) return;
-      const nextTurn = button.dataset.turn === "10plus" ? "10plus" : Number(button.dataset.turn);
-      state.selectedRemovalTurn = String(state.selectedRemovalTurn) === String(nextTurn) ? null : nextTurn;
-      renderRemoval(state.removal || {});
-    });
-  }
-}
-
-function buildRemovalTurnBuckets(cards) {
-  const buckets = Array.from({length: 10}, (_item, index) => ({
-    key: index === 9 ? "10plus" : index + 1,
-    label: index === 9 ? "10+" : `T${index + 1}`,
-    uses: 0,
-  }));
-  for (const card of cards) {
-    for (const row of card.turn_histogram || []) {
-      const turn = Number(row.turn || 0);
-      if (!turn) continue;
-      const bucket = buckets[turn >= 10 ? 9 : turn - 1];
-      bucket.uses += Number(row.uses || 0);
-    }
-  }
-  return buckets;
-}
-
-function renderRemovalTable(cards, cacheReady, totalCount) {
-  if (!els.removalCardTable) return;
-  if (els.removalTableCount) {
-    const turnSuffix = state.selectedRemovalTurn != null ? `, turn ${state.selectedRemovalTurn === "10plus" ? "10+" : state.selectedRemovalTurn}` : "";
-    els.removalTableCount.textContent = `${numberLabel(totalCount || cards.length)} card(s)${turnSuffix}`;
-  }
-  if (!cacheReady) {
-    els.removalCardTable.innerHTML = '<tr><td colspan="8" class="empty">Build removal analytics to populate this table.</td></tr>';
-    return;
-  }
-  if (!cards.length) {
-    els.removalCardTable.innerHTML = '<tr><td colspan="8" class="empty">No removal cards match the current filters.</td></tr>';
-  } else {
-    els.removalCardTable.innerHTML = cards.map((card) => `
-      <tr class="removal-row ${card.card_key === state.selectedRemovalCardKey ? "selected" : ""}" data-card-key="${escapeHtml(card.card_key)}">
-        <td>
-          <strong>${escapeHtml(card.name)}</strong>
-        </td>
-        <td>${escapeHtml(groupLabel(card.group))}</td>
-        <td>${escapeHtml(cardCostSummary(card))}</td>
-        <td>${metaCell(card)}</td>
-        <td>${numberLabel(removalPlayCount(card))}</td>
-        <td>${escapeHtml(turnRangeLabel(card))}</td>
-        <td>${escapeHtml(archetypeSummary(card) || "--")}</td>
-        <td>${evidenceBadge(card)}</td>
-      </tr>
-    `).join("");
-    for (const row of els.removalCardTable.querySelectorAll(".removal-row")) {
-      row.addEventListener("click", () => selectRemovalCard(row.dataset.cardKey));
-    }
-  }
-}
-
-function groupLabel(group) {
-  return {
-    spot_removal: "Removal",
-    board_wipe: "Wipe",
-    bounce_tempo: "Bounce",
-    counterspell: "Counter",
-    narrow_answer: "Removal",
-  }[group] || "Removal";
-}
-
-function metaCell(card) {
-  if (card.meta_deck_count) return `${numberLabel(card.meta_deck_count)} deck(s)`;
-  return "--";
-}
-
-function turnRangeLabel(card) {
-  if (card.observed_turn_range?.label) return card.observed_turn_range.label;
-  if (card.first_respect_turn) return `T${card.first_respect_turn}`;
-  return "--";
-}
-
-function archetypeSummary(card) {
-  const rows = card.top_archetypes || card.top_meta_archetypes || [];
-  return rows.slice(0, 2).map((row) => row.name).filter(Boolean).join(", ");
-}
-
-function formatDecimal(value, digits = 1) {
-  const number = Number(value || 0);
-  if (!Number.isFinite(number)) return "0";
-  return number.toFixed(digits);
-}
-
-function evidenceBadge(card) {
-  const tiers = card.evidence_tiers || {};
-  if (tiers.confirmed_effect) return `<span class="evidence-badge high">confirmed</span>`;
-  if (tiers.confirmed_cast) return `<span class="evidence-badge medium">cast</span>`;
-  if (card.meta_deck_count) return `<span class="evidence-badge meta">untapped</span>`;
-  return `<span class="evidence-badge low">review</span>`;
-}
-
-async function selectRemovalCard(cardKey) {
-  if (!cardKey) return;
-  openRemovalDrawer();
-  els.removalCardDetail.innerHTML = '<div class="empty">Loading card detail...</div>';
-  try {
-    const detail = await api(`/api/removal/cards/${cardKey}?event_limit=20`);
-    renderRemovalCardDetail(detail);
-  } catch (error) {
-    els.removalCardDetail.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
-  }
-}
-
-function openRemovalDrawer() {
-  if (!els.removalDetailOverlay) return;
-  els.removalDetailOverlay.hidden = false;
-}
-
-function closeRemovalDrawer() {
-  if (!els.removalDetailOverlay) return;
-  els.removalDetailOverlay.hidden = true;
-}
-
-function renderRemovalCardDetail(detail) {
-  const card = detail.card || {};
-  const metadata = detail.metadata || {};
-  const events = (detail.events || []).filter((event) => event.actor !== "player");
-  const meta = detail.meta || [];
-  els.removalCardDetail.innerHTML = `
-    <div class="removal-detail-head">
-      <div class="removal-detail-title">
-        <h3 id="removal-detail-name">${escapeHtml(card.name || "Unknown card")}</h3>
-        <span class="detail-type">${escapeHtml(cardDetailSubline(metadata))}</span>
-      </div>
-      <div class="removal-detail-actions">
-        <span class="mana-cost">${escapeHtml(metadata.mana_cost || "--")}</span>
-        <button id="removal-drawer-close" class="ghost tiny-button" type="button">Close</button>
-      </div>
-    </div>
-    ${metadata.oracle_text ? `<p class="oracle-text">${escapeHtml(metadata.oracle_text)}</p>` : ""}
-    ${metadata.scryfall_id ? `<a href="https://scryfall.com/card/${escapeHtml(metadata.scryfall_id)}" target="_blank" rel="noreferrer">Open on Scryfall</a>` : ""}
-    <div class="detail-stat-grid">
-      ${removalDetailStat("Opponent", card.opponent_uses)}
-      ${removalDetailStat("Untapped", card.meta_deck_count ? `${numberLabel(card.meta_deck_count)} deck(s)` : "--")}
-      ${removalDetailStat("Turns", turnRangeLabel(card))}
-    </div>
-    <details>
-      <summary>Opponent evidence</summary>
-      ${events.length ? events.map(removalEventRow).join("") : '<div class="empty">No opponent events recorded for this card.</div>'}
-    </details>
-    <details>
-      <summary>Untapped</summary>
-      ${meta.length ? meta.slice(0, 12).map((row) => `
-        <div class="evidence-row">
-          <strong>${escapeHtml(row.deck_name || row.archetype || "Untapped deck")}</strong>
-          <span>${escapeHtml(row.archetype || "")}</span>
-          <small>${numberLabel(row.copies)} copie(s)</small>
-        </div>
-      `).join("") : '<div class="empty">This card was not found in the current Untapped snapshot.</div>'}
-    </details>
-  `;
-  els.removalCardDetail.querySelector("#removal-drawer-close")?.addEventListener("click", closeRemovalDrawer);
-}
-
-function compactTypeLine(typeLine) {
-  const raw = String(typeLine || "").split("—")[0].split("-")[0].trim();
-  const labels = ["Instant", "Sorcery", "Enchantment", "Artifact", "Creature", "Planeswalker", "Battle"];
-  return labels.find((label) => raw.includes(label)) || raw || "--";
-}
-
-function cardDetailSubline(metadata) {
-  return [
-    compactTypeLine(metadata.type_line),
-    colorSummary(metadata.colors),
-    manaValueLabel(metadata.mana_value),
-  ].filter(Boolean).join(" | ");
-}
-
-function cardCostSummary(card) {
-  return [
-    card.mana_cost || "--",
-    manaValueLabel(card.mana_value),
-  ].filter(Boolean).join(" | ");
-}
-
-function manaValueLabel(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "";
-  return `Cost ${Number.isInteger(number) ? number : formatDecimal(number, 1)}`;
-}
-
-function colorSummary(colors) {
-  const colorNames = {
-    W: "White",
-    U: "Blue",
-    B: "Black",
-    R: "Red",
-    G: "Green",
-    C: "Colorless",
-  };
-  const values = Array.isArray(colors) ? colors : [];
-  if (!values.length) return "Colorless";
-  return values.map((color) => colorNames[String(color).toUpperCase()] || String(color)).join("/");
-}
-
-function removalDetailStat(label, value) {
-  return `
-    <div class="detail-stat">
-      <span>${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value ?? "--")}</strong>
-    </div>
-  `;
-}
-
-function removalEventRow(event) {
-  const refs = event.source_refs || [];
-  const replayRef = refs.find((ref) => ref.source_url);
-  return `
-    <div class="evidence-row">
-      <strong>${escapeHtml(turnLabel(event.turn))} ${escapeHtml(event.actor || "unknown")}</strong>
-      <span>${escapeHtml(event.summary || "")}</span>
-      <small>${escapeHtml(event.source || "")} | ${escapeHtml(event.evidence_tier || "")}${event.effect_confirmed ? " | confirmed" : ""}</small>
-      ${event.target_text ? `<small>Target: ${escapeHtml(event.target_text)}</small>` : ""}
-      ${replayRef?.source_url ? `<a href="${escapeHtml(replayRef.source_url)}" target="_blank" rel="noreferrer">Untapped replay</a>` : ""}
-    </div>
-  `;
-}
-
 els.metaImportButton.addEventListener("click", async () => {
   const text = els.metaText.value.trim();
   if (!text) {
-    els.metaSummary.innerHTML = '<div class="error">Paste meta rows or JSON first.</div>';
+    els.metaSummary.innerHTML = '<div class="error">请先粘贴环境数据或 JSON。</div>';
     return;
   }
   els.metaImportButton.disabled = true;
-  els.metaImportButton.textContent = "Saving...";
+  els.metaImportButton.textContent = "正在保存…";
   try {
     const payload = await api("/api/meta", {
       method: "POST",
@@ -5471,7 +4835,7 @@ els.metaImportButton.addEventListener("click", async () => {
     els.metaSummary.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
   } finally {
     els.metaImportButton.disabled = false;
-    els.metaImportButton.textContent = "Save pasted meta snapshot";
+    els.metaImportButton.textContent = t("settings.import_meta");
   }
 });
 
@@ -5488,7 +4852,7 @@ if (els.manualSeasonResetButton) {
 if (els.metaRefreshButton) {
   els.metaRefreshButton.addEventListener("click", async () => {
     els.metaRefreshButton.disabled = true;
-    els.metaRefreshButton.textContent = "Refreshing...";
+    els.metaRefreshButton.textContent = "正在刷新…";
     try {
       const payload = await api("/api/meta", {
         method: "POST",
@@ -5497,12 +4861,7 @@ if (els.metaRefreshButton) {
       state.meta = payload;
       renderMetaSummary(payload.snapshot);
       await loadReadiness();
-      // Meta writes invalidate Removal cache; reload if that tab is open / warm.
-      if (document.body.dataset.workflowView === "removal" || state.removal) {
-        await loadRemoval();
-      } else {
-        await refreshSidebarStatus();
-      }
+      await refreshSidebarStatus();
       if (state.selectedGame) {
         await loadPrivacyPreview(state.selectedGame.game.index);
       }
@@ -5510,73 +4869,8 @@ if (els.metaRefreshButton) {
       els.metaSummary.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
     } finally {
       els.metaRefreshButton.disabled = false;
-      els.metaRefreshButton.textContent = "Refresh Untapped meta";
+      els.metaRefreshButton.textContent = t("settings.refresh_meta");
     }
-  });
-}
-
-if (els.removalRebuildButton) {
-  els.removalRebuildButton.addEventListener("click", refreshRemoval);
-}
-
-for (const control of [
-  els.removalGroupFilter,
-]) {
-  if (control) {
-    control.addEventListener("change", () => {
-      state.selectedRemovalTurn = null;
-      loadRemoval();
-    });
-  }
-}
-
-if (els.removalModeButtons) {
-  for (const button of els.removalModeButtons.querySelectorAll("[data-removal-mode]")) {
-    button.addEventListener("click", () => {
-      state.removalGraphMode = button.dataset.removalMode || "plays";
-      if (state.removalGraphMode === "decks") {
-        state.selectedRemovalTurn = null;
-      }
-      for (const item of els.removalModeButtons.querySelectorAll("[data-removal-mode]")) {
-        item.classList.toggle("active", item === button);
-      }
-      loadRemoval();
-    });
-  }
-}
-
-if (els.removalCategoryButtons) {
-  for (const button of els.removalCategoryButtons.querySelectorAll("[data-removal-group]")) {
-    button.addEventListener("click", () => {
-      const group = button.dataset.removalGroup || "all";
-      if (els.removalGroupFilter) els.removalGroupFilter.value = group;
-      state.selectedRemovalTurn = null;
-      for (const item of els.removalCategoryButtons.querySelectorAll("[data-removal-group]")) {
-        item.classList.toggle("active", item === button);
-      }
-      loadRemoval();
-    });
-  }
-}
-
-if (els.removalArchetypeFilter) {
-  els.removalArchetypeFilter.addEventListener("change", () => {
-    state.removalArchetype = els.removalArchetypeFilter.value || "all";
-    state.selectedRemovalTurn = null;
-    renderRemoval(state.removal || {});
-  });
-}
-
-if (els.removalDetailOverlay) {
-  els.removalDetailOverlay.addEventListener("click", (event) => {
-    if (event.target === els.removalDetailOverlay) closeRemovalDrawer();
-  });
-}
-
-if (els.removalSearch) {
-  els.removalSearch.addEventListener("input", () => {
-    state.selectedRemovalTurn = null;
-    loadRemoval();
   });
 }
 
@@ -5587,8 +4881,8 @@ els.buildCardDbButton.addEventListener("click", async () => {
     state.setup = payload.setup;
     renderSetupStatus(payload.setup);
     els.importMeta.textContent = payload.updated
-      ? `Built card DB with ${payload.record_count} records from ${payload.source}`
-      : `Kept the cached card DB with ${payload.record_count} records.`;
+      ? `已构建卡库，包含 ${payload.record_count} 条卡牌记录，来源：${payload.source}`
+      : `沿用已有卡库，包含 ${payload.record_count} 条卡牌记录。`;
   } catch (error) {
     els.importMeta.textContent = error.message;
   } finally {
@@ -5599,9 +4893,66 @@ els.buildCardDbButton.addEventListener("click", async () => {
 els.savedSearch.addEventListener("input", () => renderSavedReviews());
 
 els.clearGameButton.addEventListener("click", () => {
-  state.selectedGame = null;
-  clearGameViews("Pick a game from the list to see the board.");
+  activateWorkflow("dashboard");
 });
+
+els.aiAnalysisButton.addEventListener("click", async () => {
+  const path = aiAnalysisPath();
+  const current = state.aiAnalyses.get(path);
+  if (!path || state.selectedGame.ai_report || current?.saved || current?.pending) return;
+  const analysis = {pending: true, stage: "preparing", report: ""};
+  state.aiAnalyses.set(path, analysis);
+  renderAIAnalysis();
+  try {
+    await streamAIAnalysis(path, (event) => {
+      if (event.type === "status") analysis.stage = event.stage;
+      if (event.type === "delta") {
+        analysis.stage = "writing";
+        analysis.report += event.text;
+      }
+      if (event.type === "done") {
+        analysis.report = event.report;
+        analysis.saved = true;
+      }
+      if (aiAnalysisPath() === path) renderAIAnalysis();
+    });
+  } catch (error) {
+    analysis.error = error.message;
+  } finally {
+    analysis.pending = false;
+    renderAIAnalysis();
+  }
+});
+
+async function streamAIAnalysis(path, onEvent) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+  });
+  if (!response.ok) throw new Error((await response.json()).error || t("review.ai_interrupted"));
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error(t("review.ai_interrupted"));
+      buffer += decoder.decode(chunk.value, {stream: true});
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type === "error") throw new Error(event.message);
+        onEvent(event);
+        if (event.type === "done") return;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 
 function importRequestPayload({defaultLogs = false, persist = true, confirmSeasonReset = false} = {}) {
   return {
@@ -5622,11 +4973,11 @@ async function importLogs({defaultLogs = false, reason = "manual", confirmSeason
   stopImportProgressDrift();
   els.importMeta.textContent = "";
   els.importMeta.hidden = true;
-  setImportProgress(5, "Preparing import", "Checking local paths and app settings.");
+  setImportProgress(5, t("import.prepare"), "正在检查本地路径和应用设置。");
   try {
     await waitForPaint();
-    setImportProgress(35, "Importing Arena logs", "Checking the card database, parsing games, and saving replay evidence.");
-    startImportProgressDrift(35, 82, "Importing Arena logs", "Reading logs, parsing games, and saving replay evidence.");
+    setImportProgress(35, t("import.action"), "正在检查卡库、解析对局并保存回放证据。");
+    startImportProgressDrift(35, 82, t("import.action"), "正在读取日志、解析对局并保存回放证据。");
     const payload = await api("/api/imports", {
       method: "POST",
       body: JSON.stringify(importRequestPayload({defaultLogs, persist: true, confirmSeasonReset})),
@@ -5635,21 +4986,27 @@ async function importLogs({defaultLogs = false, reason = "manual", confirmSeason
     if (payload.season_reset?.confirmation_required) {
       setImportProgress(
         100,
-        "Seasonal reset detected",
-        "Confirm whether to back up the old season and start fresh."
+        "检测到赛季重置",
+        "请确认是否备份上一赛季并开始新赛季。"
       );
       const confirmed = window.confirm(seasonResetPrompt(payload.season_reset));
       if (confirmed) {
-        setImportProgress(12, "Starting season reset", "Creating a backup, clearing history, and refreshing Untapped meta.");
+        setImportProgress(12, "开始赛季重置", "正在创建备份、清理历史并刷新 Untapped 环境。");
         return await importLogs({defaultLogs, reason, confirmSeasonReset: true});
       }
       await delay(250);
       hideImportProgress();
       els.importMeta.hidden = false;
-      els.importMeta.textContent = "Seasonal reset detected. Nothing was cleared because you did not confirm.";
+      els.importMeta.textContent = "检测到赛季重置。你未确认，历史数据已保留。";
       return;
     }
     if (payload.season_reset?.confirmed) {
+      state.aiAnalyses.clear();
+      state.importId = null;
+      state.games = [];
+      state.selectedGame = null;
+      renderGames();
+      clearGameViews("从列表选择一局查看场面。");
       const metaPayload = payload.season_reset?.meta_refresh?.meta || payload.meta;
       if (metaPayload) {
         state.meta = metaPayload;
@@ -5659,41 +5016,30 @@ async function importLogs({defaultLogs = false, reason = "manual", confirmSeason
       }
       await loadSeasonBackups();
     }
-    setImportProgress(84, "Saving games", "Updating the local review history.");
-    state.importId = payload.import_id;
-    state.games = payload.games;
+    setImportProgress(84, "保存对局", "正在更新本地复盘历史。");
     renderImportSummary(payload, {});
-    renderGames();
     if (payload.persisted) {
-      setImportProgress(92, "Refreshing saved logs", "Loading saved review history.");
-      await loadSavedReviews();
+      setImportProgress(92, "刷新对局列表", "正在加载已保存的对局。");
+      await loadSavedReviews(0);
     } else {
       await refreshSidebarStatus();
     }
-    let emptyMessage = "No filtered games found.";
+    let emptyMessage = "没有符合筛选条件的对局。";
     if (payload.detailed_logs === "disabled" && payload.validation_report?.summary?.games_scanned === 0) {
-      emptyMessage = "Detailed Logs is off. Enable it in Arena Settings → Account, restart Arena, and play a match before importing again.";
+      emptyMessage = "Arena 的详细日志已关闭。请在 Settings → Account 中开启 Detailed Logs，重启 Arena 并打一局，再重新导入。";
       els.importMeta.textContent = emptyMessage;
     }
     setImportProgress(
       100,
-      "Import complete",
-      payload.games.length ? `Found ${payload.games.length} game(s) matching the filters.` : emptyMessage
+      "导入完成",
+      payload.games.length ? `找到 ${payload.games.length} 局对局 符合筛选条件。` : emptyMessage
     );
     await delay(250);
     hideImportProgress();
     els.importMeta.hidden = false;
-    if (payload.games.length > 0) {
-      state.selectedGame = null;
-      clearGameViews("Pick a game from the list to see the board.");
-      activateWorkflow("review");
-    } else {
-      clearGameViews(emptyMessage);
-    }
   } catch (error) {
     stopImportProgressDrift();
-    setImportProgress(100, "Import failed", error.message, "error");
-    clearGameViews(error.message);
+    setImportProgress(100, "导入失败", error.message, "error");
     els.importMeta.textContent = error.message;
     await delay(250);
     hideImportProgress();
@@ -5711,12 +5057,12 @@ function seasonResetPrompt(seasonReset) {
     .filter(Boolean)
     .join("\n\n");
   return [
-    "Seasonal reset detected.",
+    "检测到赛季重置。",
     "",
-    "Create a backup and start a fresh season now?",
+    "现在备份并开始新赛季吗？",
     "",
-    "This backs up first (Import on that backup row undoes it), then clears reviews, archives, exports, replay artifacts, and Removal analytics, and refreshes Untapped meta. Card database stays.",
-    evidence ? `\nEvidence:\n${evidence}` : "",
+    "应用会先创建备份，再清理复盘、归档、导出文件、回放，并刷新 Untapped 环境。卡库会保留。之后可从备份列表还原。",
+    evidence ? `\n证据：\n${evidence}` : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -5728,7 +5074,7 @@ els.form.addEventListener("submit", async (event) => {
 els.exportPacketButton.addEventListener("click", async () => {
   if (!state.importId || !state.selectedGame) return;
   els.exportPacketButton.disabled = true;
-  els.exportPacketButton.textContent = "Building packet...";
+  els.exportPacketButton.textContent = "正在生成复盘包…";
   try {
     const payload = await api(
       `/api/imports/${state.importId}/games/${state.selectedGame.game.index}/coach-packet-bundle`,
@@ -5739,7 +5085,7 @@ els.exportPacketButton.addEventListener("click", async () => {
     els.privacyPreview.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
   } finally {
     els.exportPacketButton.disabled = !state.selectedGame;
-    els.exportPacketButton.textContent = "Export";
+    els.exportPacketButton.textContent = t("nav.export");
   }
 });
 
@@ -5747,11 +5093,11 @@ els.untappedImportButton.addEventListener("click", async () => {
   if (!state.importId || !state.selectedGame) return;
   const url = els.untappedUrl.value.trim();
   if (!url) {
-    els.externalEvidenceView.innerHTML = '<div class="error">Paste an Untapped replay URL first.</div>';
+    els.externalEvidenceView.innerHTML = '<div class="error">请先粘贴 Untapped 回放链接。</div>';
     return;
   }
   els.untappedImportButton.disabled = true;
-  els.untappedImportButton.textContent = "Importing replay...";
+  els.untappedImportButton.textContent = "正在导入回放…";
   try {
     await api(
       `/api/imports/${state.importId}/games/${state.selectedGame.game.index}/untapped-replay`,
@@ -5763,7 +5109,7 @@ els.untappedImportButton.addEventListener("click", async () => {
     els.externalEvidenceView.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
   } finally {
     els.untappedImportButton.disabled = !state.selectedGame;
-    els.untappedImportButton.textContent = "Import Untapped replay";
+    els.untappedImportButton.textContent = t("export.import_untapped");
   }
 });
 
@@ -5771,24 +5117,24 @@ function setBusy(isBusy) {
   state.importBusy = isBusy;
   const importButton = els.form.querySelector("button[type=submit]");
   importButton.disabled = isBusy;
-  importButton.textContent = isBusy ? "Importing..." : "Import Arena logs";
+  importButton.textContent = isBusy ? "正在导入…" : t("import.action");
 }
 
 function renderGames() {
   renderSetupStatus();
   if (!state.games.length) {
-    els.gameList.innerHTML = '<div class="empty">No games match the current filters.</div>';
+    els.gameList.innerHTML = '<div class="empty">没有符合筛选条件的对局。</div>';
     return;
   }
   els.gameList.innerHTML = state.games.map((game) => `
     <button class="game-row" data-index="${game.index}">
-      <span class="result ${classToken(game.result)}">${escapeHtml(game.result)}</span>
+      <span class="result ${classToken(game.result)}">${escapeHtml(labelZh(game.result))}</span>
       <div class="game-row-main">
-        <strong>${escapeHtml(game.queue || game.event_id || "Unknown queue")}</strong>
+        <strong>${escapeHtml(queueLabel(game))}</strong>
         <span>${escapeHtml(game.match_id)}</span>
       </div>
       ${gameSummaryChips(game)}
-      <small>${game.last_timestamp ? `Last seen ${escapeHtml(game.last_timestamp)}` : "No timestamp parsed"}</small>
+      <small>${game.last_timestamp ? `最近记录 ${escapeHtml(game.last_timestamp)}` : "未解析到时间"}</small>
     </button>
   `).join("");
   for (const button of els.gameList.querySelectorAll("button")) {
@@ -5800,16 +5146,16 @@ function renderGames() {
 }
 
 function gameSummaryChips(game) {
-  const evidenceLevel = game.parser_evidence?.coverage_level || "unknown";
+  const evidenceLevel = labelZh(game.parser_evidence?.coverage_level || "unknown");
   const deckLabel = game.deck_card_count
-    ? `${game.deck_card_count} deck`
-    : "no deck";
+    ? `${game.deck_card_count} 张牌`
+    : "无牌表";
   const chips = [
-    [`${game.max_turn || 0}`, "turns"],
-    [`${game.reduced_timeline_count || 0}`, "events"],
-    [`${game.snapshot_count || 0}`, "boards"],
-    [deckLabel, "cards"],
-    [evidenceLevel, "evidence"],
+    [`${game.max_turn || 0}`, t("review.turn_label")],
+    [`${game.reduced_timeline_count || 0}`, "个事件"],
+    [`${game.snapshot_count || 0}`, "个快照"],
+    [deckLabel, ""],
+    [evidenceLevel, t("review.evidence")],
   ];
   return `
     <div class="game-chips">
@@ -5822,7 +5168,7 @@ function gameSummaryChips(game) {
 
 function renderSavedReviews(reviews = state.savedReviews) {
   if (!reviews.length) {
-    els.savedList.innerHTML = '<div class="empty">No saved reviews yet.</div>';
+    els.savedList.innerHTML = '<div class="empty">暂无已保存的复盘。</div>';
     return;
   }
   const query = els.savedSearch.value.trim().toLowerCase();
@@ -5830,18 +5176,18 @@ function renderSavedReviews(reviews = state.savedReviews) {
     ? reviews.filter((review) => savedReviewMatches(review, query))
     : reviews;
   if (!visibleReviews.length) {
-    els.savedList.innerHTML = '<div class="empty">No saved reviews match.</div>';
+    els.savedList.innerHTML = '<div class="empty">没有符合条件的复盘。</div>';
     return;
   }
   els.savedList.innerHTML = visibleReviews.slice(0, 12).map((review) => `
     <div class="saved-row">
       <button type="button" class="saved-load" data-import-id="${escapeHtml(review.import_id)}">
         <strong>${escapeHtml(review.created_at || review.import_id)}</strong>
-        <span>${escapeHtml(review.detailed_logs || "unknown")} logs</span>
+        <span>详细日志：${escapeHtml(labelZh(review.detailed_logs || "unknown"))}</span>
         ${savedReviewChips(review)}
         <small>${escapeHtml(review.source_path || review.import_id)}</small>
       </button>
-      <button type="button" class="saved-delete" data-import-id="${escapeHtml(review.import_id)}">Delete</button>
+      <button type="button" class="saved-delete" data-import-id="${escapeHtml(review.import_id)}">删除</button>
     </div>
   `).join("");
   for (const button of els.savedList.querySelectorAll(".saved-load")) {
@@ -5854,9 +5200,9 @@ function renderSavedReviews(reviews = state.savedReviews) {
 
 function savedReviewChips(review) {
   const chips = [
-    [`${review.game_count || 0}`, "games"],
-    [`${review.external_artifact_count || 0}`, "replays"],
-    [`${review.llm_export_count || 0}`, "exports"],
+    [`${review.game_count || 0}`, "局对局"],
+    [`${review.external_artifact_count || 0}`, "场回放"],
+    [`${review.llm_export_count || 0}`, "份导出"],
   ];
   return `
     <div class="review-chips">
@@ -5889,10 +5235,10 @@ async function loadSavedReview(importId) {
     renderGames();
     if (payload.games.length > 0) {
       state.selectedGame = null;
-      clearGameViews("Pick a game from the list to see the board.");
+      clearGameViews("从列表选择一局查看场面。");
       activateWorkflow("review");
     } else {
-      clearGameViews("Saved review has no games.");
+      clearGameViews("这条复盘记录没有对局。");
     }
   } catch (error) {
     state.selectedGame = null;
@@ -5904,25 +5250,30 @@ async function loadSavedReview(importId) {
 async function deleteSavedReview(importId) {
   if (!importId) return;
   const confirmed = window.confirm(
-    "Delete this saved review and its saved reports? Raw log archives are kept."
+    "删除这条复盘及其报告吗？原始日志归档会保留。"
   );
   if (!confirmed) return;
   try {
     const payload = await api(`/api/reviews/${importId}`, {method: "DELETE"});
+    const gamePathPrefix = `/api/imports/${encodeURIComponent(importId)}/games/`;
+    for (const path of state.aiAnalyses.keys()) {
+      if (path.startsWith(gamePathPrefix)) state.aiAnalyses.delete(path);
+    }
     state.savedReviews = payload.reviews || [];
     renderSavedReviews();
-    renderDashboardSummary();
+    await loadMatchList();
+    await refreshSidebarStatus();
     renderSettingsReadiness();
     if (state.importId === importId) {
       state.importId = null;
       state.games = [];
       state.selectedGame = null;
       renderGames();
-      clearGameViews("Saved review deleted.");
-      els.importMeta.textContent = "Saved review deleted. Raw log archives were kept.";
+      clearGameViews("已删除复盘。");
+      els.importMeta.textContent = "已删除复盘，原始日志归档已保留。";
     }
   } catch (error) {
-    els.importMeta.textContent = `Delete saved review: ${error.message}`;
+    els.importMeta.textContent = `删除复盘失败： ${error.message}`;
   }
 }
 
@@ -5935,23 +5286,19 @@ function renderImportSummary(payload, options = {}) {
   const deckCount = (payload.games || []).filter((game) => game.deck_card_count > 0).length;
   const snapshotCount = (payload.games || []).reduce((total, game) => total + Number(game.snapshot_count || 0), 0);
   const latest = (payload.games || []).find((game) => game.last_timestamp)?.last_timestamp;
-  const prefix = options.prefix || (options.saved ? "Loaded saved review: " : "");
+  const prefix = options.prefix || (options.saved ? "已加载复盘：" : "");
   const companion = payload.untapped_companion?.discovery || {};
   const companionText = companion.enabled
-    ? `, Untapped local replays: ${companion.attached_count || 0}/${companion.matched_count || 0} attached, ${companion.archived_log_count || 0} Companion log(s) archived`
+    ? `，Untapped 本地回放： ${companion.attached_count || 0}/${companion.matched_count || 0} 个已关联， ${companion.archived_log_count || 0}  个 Companion 日志已归档`
     : "";
-  const removal = payload.removal_rebuild || {};
-  const removalText = removal.ready
-    ? `, Removal updated: ${numberLabel(removal.card_count)} card(s) from ${numberLabel(removal.game_count)} game(s)`
-    : (removal.error ? `, Removal update failed: ${removal.error}` : "");
-  const duplicateText = duplicateCount ? `, skipped ${numberLabel(duplicateCount)} already-saved game(s)` : "";
-  const gameLabel = options.saved ? "game(s)" : "new game(s)";
+  const duplicateText = duplicateCount ? `，已跳过 ${numberLabel(duplicateCount)} 局已保存的对局` : "";
+  const gameLabel = options.saved ? "局对局" : "局新对局";
   const cardStage = payload.pipeline?.stages?.find((stage) => stage.name === "card_catalog");
   const cardWarning = cardStage?.refresh_error
-    ? `. Card database update failed. ${cardStage.card_records ? "Using the previous card database." : "Some cards may show as numeric IDs."}`
+    ? `。卡库更新失败。 ${cardStage.card_records ? "正在使用上一次的卡库。" : "部分卡牌可能仅显示数字 ID。"}`
     : "";
   els.importMeta.textContent =
-    `${prefix}${gameCount} ${gameLabel}, ${lossCount} loss(es), ${deckCount} deck(s), ${snapshotCount} board snapshot(s), ${payload.entries} entries, ${logCount} log file(s), archived ${archiveCount}${duplicateText}${companionText}${removalText}, detailed logs: ${payload.detailed_logs}${latest ? `, latest ${latest}` : ""}${cardWarning}`;
+    `${prefix}${gameCount} ${gameLabel}, ${lossCount} 场败局， ${deckCount} 份牌表, ${snapshotCount} 个场面快照， ${payload.entries} 条记录， ${logCount} 个日志文件，已归档 ${archiveCount} 个${duplicateText}${companionText}，详细日志： ${labelZh(payload.detailed_logs)}${latest ? `，最近 ${latest}` : ""}${cardWarning}`;
   renderValidationSummary(payload.validation_report);
 }
 
@@ -5964,42 +5311,55 @@ function renderValidationSummary(report) {
   const missing = report.missing_real_log_cases || [];
   const coverageCounts = summary.coverage_counts || {};
   const coverage = Object.entries(coverageCounts)
-    .map(([level, count]) => `${level}: ${count}`)
-    .join(", ") || "none";
+    .map(([level, count]) => `${labelZh(level)}：${count}`)
+    .join(", ") || "无";
   els.validationSummary.innerHTML = `
-    <strong>Parser validation</strong>
-    <span>${summary.review_games || 0} review game(s), coverage ${escapeHtml(coverage)}</span>
-    <span>${summary.damage_assignment_cards || 0} damage-assignment cards, ${summary.multi_blocker_attackers || 0} multi-blocker attackers, ${summary.non_player_attack_targets || 0} battle/planeswalker targets</span>
-    ${missing.length ? `<ul>${missing.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">No validation gaps in this import.</p>'}
+    <strong>解析校验</strong>
+    <span>${summary.review_games || 0} 局复盘，覆盖程度 ${escapeHtml(coverage)}</span>
+    <span>${summary.damage_assignment_cards || 0} 张含伤害分配的牌， ${summary.multi_blocker_attackers || 0} 个被多个生物阻挡的攻击者， ${summary.non_player_attack_targets || 0} 个战役或鹏洛客目标</span>
+    ${missing.length ? `<ul>${missing.map((item) => `<li>${escapeHtml(labelZh(item))}</li>`).join("")}</ul>` : '<p class="muted">本次导入未发现证据缺口。</p>'}
   `;
 }
 
-async function selectGame(index) {
-  if (!state.importId) return;
+let gameSelectionRequest = 0;
+
+async function selectGame(index, {importId = state.importId, openReview = false} = {}) {
+  if (!importId) return;
+  const request = ++gameSelectionRequest;
   try {
-    const payload = await api(`/api/imports/${state.importId}/games/${index}?max_pivots=8&transport=review-v2`);
+    const payload = await api(`/api/imports/${encodeURIComponent(importId)}/games/${encodeURIComponent(index)}?max_pivots=8&transport=review-v2`);
+    if (request !== gameSelectionRequest) return;
+    if (openReview) {
+      state.importId = importId;
+      state.games = [payload.game];
+      renderGames();
+    }
     state.selectedGame = payload;
     renderGame(payload);
+    if (openReview) activateWorkflow("review");
   } catch (error) {
+    if (request !== gameSelectionRequest) return;
     state.selectedGame = null;
     clearGameViews(error.message);
     els.importMeta.textContent = error.message;
+    els.importMeta.hidden = false;
   }
 }
 
 function renderGame(payload) {
   const game = payload.game;
-  els.gameTitle.textContent = `${game.result.toUpperCase()} - ${game.queue || game.event_id || "Unknown queue"}`;
-  const deckMeta = game.deck_card_count ? ` | ${game.deck_card_count}-card deck` : "";
+  els.gameTitle.textContent = t("review.result_title", {result: labelZh(game.result), queue: queueLabel(game)});
+  const deckMeta = game.deck_card_count ? ` | ${game.deck_card_count} 张牌` : "";
   const coverageMeta = game.parser_evidence?.coverage_level
-    ? ` | ${game.parser_evidence.coverage_level} evidence`
+    ? ` | ${labelZh(game.parser_evidence.coverage_level)}证据`
     : "";
   els.gameMeta.textContent =
-    `Match ${game.match_id} | ${game.max_turn} turns | ${game.snapshot_count} snapshots${deckMeta}${coverageMeta}`;
+    `对局 ${game.match_id} | ${game.max_turn} 回合 | ${game.snapshot_count} 个快照${deckMeta}${coverageMeta}`;
   const snapshotIndex = payload.snapshot_index?.length ? payload.snapshot_index : payload.snapshots;
   renderSnapshotSelect(snapshotIndex || []);
   selectSnapshot(snapshotIndex?.at(-1)?.index);
   renderAnalysis(payload.analysis, payload.parser_evidence || game.parser_evidence, game.log_stats);
+  renderAIAnalysis();
   renderUntappedReplayHelper(payload);
   renderExternalEvidence(payload.external_artifacts || []);
   renderDownloadReplayLink(payload.external_artifacts || []);
@@ -6009,6 +5369,272 @@ function renderGame(payload) {
   els.untappedImportButton.disabled = false;
   document.body.dataset.gameSelected = "1";
 }
+
+function aiAnalysisPath() {
+  const index = state.selectedGame?.game.index;
+  if (!state.importId || index === undefined) return null;
+  return `/api/imports/${encodeURIComponent(state.importId)}/games/${encodeURIComponent(index)}/ai-analysis`;
+}
+
+function createAIReportRenderer(markdownIt) {
+  const markdown = markdownIt({html: false, linkify: false});
+  markdown.validateLink = (url) => /^https:\/\//i.test(url);
+  markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+    const token = tokens[index];
+    token.attrSet("target", "_blank");
+    token.attrSet("rel", "noopener noreferrer");
+    return renderer.renderToken(tokens, index, options);
+  };
+  // Keep image descriptions without issuing requests for model-generated URLs.
+  markdown.renderer.rules.image = (tokens, index) => markdown.utils.escapeHtml(tokens[index].content);
+  markdown.renderer.rules.table_open = () => '<div class="ai-markdown-table" tabindex="0"><table>\n';
+  markdown.renderer.rules.table_close = () => '</table></div>\n';
+  return markdown;
+}
+
+const aiReportRenderer = createAIReportRenderer(window.markdownit);
+let aiReportFrame = null;
+let displayedAIReport = "";
+let displayedAIPath = null;
+let displayedAIReportGame = null;
+
+function renderAIAnalysis() {
+  const path = aiAnalysisPath();
+  const analysis = state.aiAnalyses.get(path);
+  const savedReport = state.selectedGame?.ai_report || (analysis?.saved ? analysis.report : "");
+  els.aiAnalysisButton.hidden = Boolean(savedReport);
+  els.aiAnalysisButton.disabled = !path || Boolean(analysis?.pending) || Boolean(savedReport);
+  els.aiAnalysisButton.textContent = t(analysis?.pending ? "review.ai_running" : "review.ai_action");
+  els.aiAnalysisPanel.hidden = !analysis && !savedReport;
+  const status = savedReport ? t("review.ai_saved")
+    : analysis?.error || (analysis?.pending ? t(`review.ai_${analysis.stage}`) : "");
+  els.aiAnalysisStatus.hidden = !status;
+  els.aiAnalysisStatus.classList.toggle("error", !savedReport && Boolean(analysis?.error));
+  if (els.aiAnalysisStatus.textContent !== status) els.aiAnalysisStatus.textContent = status;
+  if (path !== displayedAIPath) {
+    displayedAIPath = path;
+    renderAIReport(savedReport || analysis?.report || "");
+  }
+  if (analysis?.pending && !savedReport) {
+    if (aiReportFrame === null) {
+      aiReportFrame = requestAnimationFrame(() => {
+        aiReportFrame = null;
+        renderAIReport(state.aiAnalyses.get(aiAnalysisPath())?.report || "");
+      });
+    }
+  } else {
+    if (aiReportFrame !== null) cancelAnimationFrame(aiReportFrame);
+    aiReportFrame = null;
+    renderAIReport(savedReport || analysis?.report || "");
+  }
+}
+
+function renderAIReport(report) {
+  const game = state.selectedGame;
+  if (report === displayedAIReport && game === displayedAIReportGame) return;
+  hideAIReportCardPreview();
+  els.aiAnalysisResult.innerHTML = aiReportRenderer.render(report);
+  if (report && game) markAIReportCardNames(els.aiAnalysisResult, game);
+  displayedAIReport = report;
+  displayedAIReportGame = game;
+}
+
+function aiReportCards(game) {
+  const cards = new Map();
+  const snapshot = game.snapshots?.at(-1) || {};
+  const rows = [
+    ...(game.deck || []),
+    ...(game.reduced_timeline || []),
+    ...["known_hands", "battlefield", "graveyards"].flatMap((zone) =>
+      Object.values(snapshot[zone] || {}).flat()
+    ),
+    ...(snapshot.exile || []),
+    ...(snapshot.stack || []),
+  ];
+  for (const row of rows) {
+    const name = row.card_name;
+    if (!name) continue;
+    const key = aiCardNameKey(name);
+    const arenaId = Number.isSafeInteger(row.card_id) && row.card_id > 0 ? row.card_id : null;
+    const current = cards.get(key);
+    if (current?.arenaId && arenaId && current.arenaId !== arenaId) continue;
+    cards.set(key, {
+      name: current?.name || name,
+      arenaId: current?.arenaId || arenaId,
+      typeLine: current?.typeLine || row.card_type_line,
+      manaCost: current?.manaCost || row.mana_cost,
+      oracleText: current?.oracleText || row.oracle_text,
+    });
+  }
+  return cards;
+}
+
+function aiCardNameKey(name) {
+  return name.replaceAll("’", "'").toLowerCase();
+}
+
+function markAIReportCardNames(article, game) {
+  const cards = aiReportCards(game);
+  if (!cards.size) return;
+  const names = [...cards.keys()].sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&").replaceAll("'", "['’]"));
+  // ASCII boundaries let an English card name sit directly beside Chinese prose.
+  const pattern = new RegExp("(?<![A-Za-z0-9])(?:" + names.join("|") + ")(?![A-Za-z0-9])", "gi");
+  const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  for (const node of textNodes) {
+    if (node.parentElement.closest("a, code, pre")) continue;
+    const text = node.textContent;
+    const matches = [...text.matchAll(pattern)];
+    if (!matches.length) continue;
+    const fragment = document.createDocumentFragment();
+    let start = 0;
+    for (const match of matches) {
+      const card = cards.get(aiCardNameKey(match[0]));
+      fragment.append(text.slice(start, match.index));
+      const name = document.createElement("span");
+      name.className = "ai-card-name";
+      name.tabIndex = 0;
+      name.textContent = match[0];
+      name.dataset.cardName = card.name;
+      if (card.arenaId) name.dataset.arenaId = card.arenaId;
+      aiReportCardDetails.set(name, card);
+      fragment.append(name);
+      start = match.index + match[0].length;
+    }
+    fragment.append(text.slice(start));
+    node.replaceWith(fragment);
+  }
+}
+
+const aiReportCardDetails = new WeakMap();
+let aiCardPreviewAnchor = null;
+let aiCardPreviewTimer = null;
+
+function hideAIReportCardPreview() {
+  clearTimeout(aiCardPreviewTimer);
+  aiCardPreviewAnchor = null;
+  els.aiCardPreview.hidden = true;
+  els.aiCardPreview.replaceChildren();
+}
+
+function queueAIReportCardPreview(anchor) {
+  if (anchor === aiCardPreviewAnchor) return;
+  hideAIReportCardPreview();
+  aiCardPreviewAnchor = anchor;
+  aiCardPreviewTimer = setTimeout(() => {
+    const card = aiReportCardDetails.get(anchor);
+    if (!card) return;
+    const preview = els.aiCardPreview;
+    const header = document.createElement("div");
+    header.className = "ai-card-preview-header";
+    const title = document.createElement("strong");
+    title.textContent = card.name;
+    header.append(title);
+    if (card.manaCost) {
+      const cost = document.createElement("span");
+      cost.className = "ai-card-cost";
+      appendAIReportCardText(cost, card.manaCost);
+      header.append(cost);
+    }
+    preview.append(header);
+
+    const art = document.createElement("div");
+    art.className = "ai-card-art";
+    art.textContent = t(card.arenaId ? "review.ai_card_loading" : "review.ai_card_unavailable");
+    preview.append(art);
+    const details = document.createElement("div");
+    details.className = "ai-card-preview-details";
+    if (card.typeLine) {
+      const typeLine = document.createElement("strong");
+      typeLine.textContent = card.typeLine;
+      details.append(typeLine);
+    }
+    if (card.oracleText) {
+      const rules = document.createElement("div");
+      appendAIReportCardText(rules, card.oracleText);
+      details.append(rules);
+    }
+    if (details.hasChildNodes()) preview.append(details);
+    preview.hidden = false;
+    positionAIReportCardPreview(anchor, preview);
+
+    if (!card.arenaId) return;
+    const image = new Image();
+    image.alt = card.name;
+    image.onload = () => art.replaceChildren(image);
+    image.onerror = () => {
+      art.textContent = t("review.ai_card_unavailable");
+    };
+    image.src = "/api/card-art/" + card.arenaId + ".jpg";
+  }, 100);
+}
+
+function appendAIReportCardText(container, text) {
+  const normalized = text.replace(/\{(o[^{}]+)\}/g, "$1")
+    .replace(/o(?:\(([0-9A-Z/]+)\)|([WUBRGCTQSXYZP]|[0-9]+))/g, (_, hybrid, single) =>
+      "{" + (hybrid || single) + "}"
+    );
+  let start = 0;
+  for (const symbol of normalized.matchAll(/\{([0-9A-Z/]+)\}/g)) {
+    container.append(normalized.slice(start, symbol.index));
+    const badge = document.createElement("span");
+    badge.className = "ai-card-symbol";
+    badge.dataset.symbol = symbol[1];
+    badge.textContent = symbol[1] === "T" ? "↷" : symbol[1];
+    if (symbol[1] === "T") badge.title = t("review.ai_card_tap");
+    container.append(badge);
+    start = symbol.index + symbol[0].length;
+  }
+  container.append(normalized.slice(start));
+}
+
+function positionAIReportCardPreview(anchor, preview) {
+  const rect = anchor.getBoundingClientRect();
+  const gap = 10;
+  const maxLeft = Math.max(gap, window.innerWidth - preview.offsetWidth - gap);
+  const maxTop = Math.max(gap, window.innerHeight - preview.offsetHeight - gap);
+  let left = rect.right + gap;
+  let top = rect.top;
+  if (left > maxLeft) {
+    left = rect.left - preview.offsetWidth - gap;
+    if (left < gap) {
+      left = rect.left;
+      top = rect.bottom + gap <= maxTop ? rect.bottom + gap : rect.top - preview.offsetHeight - gap;
+    }
+  }
+  preview.style.left = Math.min(Math.max(gap, left), maxLeft) + "px";
+  preview.style.top = Math.min(Math.max(gap, top), maxTop) + "px";
+}
+
+function handleAIReportCardPreview(event) {
+  const anchor = event.target.closest(".ai-card-name");
+  if (!anchor || anchor.contains(event.relatedTarget)) return;
+  if (event.type === "pointerover" || event.type === "focusin") {
+    queueAIReportCardPreview(anchor);
+  } else if (anchor === aiCardPreviewAnchor) {
+    hideAIReportCardPreview();
+  }
+}
+
+for (const type of ["pointerover", "pointerout", "focusin", "focusout"]) {
+  els.aiAnalysisResult.addEventListener(type, handleAIReportCardPreview);
+}
+window.addEventListener("resize", hideAIReportCardPreview);
+window.addEventListener("scroll", () => {
+  const anchor = aiCardPreviewAnchor;
+  if (!anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  if (anchor === document.activeElement && rect.bottom > 0 && rect.top < window.innerHeight) {
+    if (!els.aiCardPreview.hidden) positionAIReportCardPreview(anchor, els.aiCardPreview);
+  } else {
+    hideAIReportCardPreview();
+  }
+}, {capture: true, passive: true});
+els.aiAnalysisResult.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") hideAIReportCardPreview();
+});
 
 async function loadPrivacyPreview(gameIndex) {
   if (!state.importId || gameIndex === undefined || gameIndex === null) return;
@@ -6027,20 +5653,20 @@ function renderPrivacyPreview(payload) {
   const meta = state.meta?.snapshot || null;
   const metaMatch = (payload.meta_snapshot?.matches?.player_deck_matches || [])[0];
   const rows = [];
-  rows.push(["Parsed game", `${game.max_turn || 0} turns, ${counts.snapshots || 0} board snapshots, ${counts.timeline_events || 0} timeline events`]);
-  rows.push(["Your deck", game.deck_card_count ? `${game.deck_card_count} cards` : "not recovered"]);
+  rows.push(["已解析对局", `${game.max_turn || 0} 回合， ${counts.snapshots || 0} 个场面快照， ${counts.timeline_events || 0} 个时间线事件`]);
+  rows.push(["我方牌表", game.deck_card_count ? `${game.deck_card_count} 张牌` : "未还原"]);
   if (artifacts.length) {
     const decks = artifacts[0].parsed_payload?.summary?.deck_names || [];
     const status = artifacts[0].parsed_payload?.corroboration?.status || "attached";
-    rows.push(["Untapped replay", `${status}${decks.length ? ` (${decks.join(", ")})` : ""}`]);
+    rows.push([t("export.untapped"), `${labelZh(status)}${decks.length ? ` (${decks.join(", ")})` : ""}`]);
   } else {
-    rows.push(["Untapped replay", "not attached"]);
+    rows.push([t("export.untapped"), "未关联"]);
   }
   if (meta) {
     const deckCount = (state.meta.status?.deck_count) ?? (meta.decklists || []).length;
-    rows.push(["Meta context", `${meta.source_name || "meta"}, ${deckCount} decks${metaMatch ? `, closest: ${metaMatch.name}` : ""}`]);
+    rows.push(["环境参考", `${meta.source_name || "环境数据"}, ${deckCount} 份牌表${metaMatch ? `，最接近： ${metaMatch.name}` : ""}`]);
   } else {
-    rows.push(["Meta context", "none pulled (refresh in Settings)"]);
+    rows.push(["环境参考", "暂无，可在设置中刷新"]);
   }
   els.privacyPreview.innerHTML = `
     <dl class="packet-breakdown">
@@ -6054,19 +5680,19 @@ function renderDownloadReplayLink(artifacts) {
   if (!els.downloadReplayLink) return;
   if (!replayArtifacts.length) {
     els.downloadReplayLink.classList.add("empty");
-    els.downloadReplayLink.innerHTML = "No Untapped replay attached for the selected game.";
+    els.downloadReplayLink.innerHTML = "这局尚未关联 Untapped 回放。";
     return;
   }
   els.downloadReplayLink.classList.remove("empty");
   els.downloadReplayLink.innerHTML = `
     <div>
-      <strong>Replay to watch</strong>
+      <strong>对局回放</strong>
       <span>${escapeHtml(replaySourceLabel(replayArtifacts[0]))}</span>
     </div>
     <div class="replay-link-list">
       ${replayArtifacts.map((artifact, index) => `
         <a href="${escapeHtml(artifact.source_url)}" target="_blank" rel="noreferrer">
-          ${replayArtifacts.length > 1 ? `Replay ${index + 1}` : "Open Untapped replay"}
+          ${replayArtifacts.length > 1 ? `回放 ${index + 1}` : "打开 Untapped 回放"}
         </a>
       `).join("")}
     </div>
@@ -6075,9 +5701,9 @@ function renderDownloadReplayLink(artifacts) {
 
 function replaySourceLabel(artifact) {
   if (artifact.source_type === "untapped_companion_local_log") {
-    return "Found automatically from local Untapped Companion logs.";
+    return "从本地 Untapped Companion 日志自动找到。";
   }
-  return "Attached from the pasted Untapped URL.";
+  return "通过粘贴的 Untapped 链接关联。";
 }
 
 function renderUntappedReplayHelper(payload) {
@@ -6087,23 +5713,23 @@ function renderUntappedReplayHelper(payload) {
     .filter(Boolean)
     .slice(0, 8);
   const opponentHints = opponentCardHints(payload).slice(0, 8);
-  const timeHint = game.last_timestamp || game.first_timestamp || "unknown time";
+  const timeHint = game.last_timestamp || game.first_timestamp || "时间未知";
   const rows = [
-    ["Last seen", timeHint],
-    ["Match ID", game.match_id || "unknown"],
-    ["Queue", game.queue || game.event_id || "unknown"],
-    ["Result", game.result || "unknown"],
-    ["Turns", game.max_turn || "unknown"],
+    ["最近记录", timeHint],
+    ["对局 ID", game.match_id || "未知"],
+    ["队列", queueLabel(game)],
+    ["结果", labelZh(game.result || "unknown")],
+    [t("review.turn_label"), game.max_turn || "未知"],
   ];
   els.untappedReplayHelper.innerHTML = `
-    <strong>Replay match</strong>
+    <strong>回放匹配</strong>
     <dl class="hint-grid">
       ${rows.map(([label, value]) => `
         <div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>
       `).join("")}
     </dl>
-    <small>Player deck: ${deckHints.length ? deckHints.map((name) => escapeHtml(name)).join(", ") : "deck not recovered"}</small>
-    <small>Opponent cards: ${opponentHints.length ? opponentHints.map((name) => escapeHtml(name)).join(", ") : "no public opponent cards found in snapshots"}</small>
+    <small>我方牌表： ${deckHints.length ? deckHints.map((name) => escapeHtml(name)).join(", ") : "未还原牌表"}</small>
+    <small>对手卡牌： ${opponentHints.length ? opponentHints.map((name) => escapeHtml(name)).join(", ") : "场面快照中没有对手已公开的卡牌"}</small>
   `;
 }
 
@@ -6139,7 +5765,7 @@ function addCardHint(seen, card) {
 function renderSnapshotSelect(snapshots) {
   els.snapshotSelect.innerHTML = snapshots.map((snapshot) => `
     <option value="${escapeHtml(snapshot.index)}">
-      ${escapeHtml(turnLabel(snapshot.turn))} ${escapeHtml(snapshot.phase || "")} ${escapeHtml(snapshot.step || "")}
+      ${escapeHtml(turnLabel(snapshot.turn))} ${escapeHtml(labelZh(snapshot.phase))} ${escapeHtml(labelZh(snapshot.step))}
     </option>
   `).join("");
   els.snapshotSelect.disabled = !snapshots.length;
@@ -6186,32 +5812,32 @@ async function selectSnapshot(index) {
 
 function renderSnapshot(snapshot, game) {
   if (!snapshot) {
-    els.snapshotView.innerHTML = '<div class="empty">No snapshots found.</div>';
+    els.snapshotView.innerHTML = '<div class="empty">未找到场面快照。</div>';
     return;
   }
   const life = Object.entries(snapshot.life_totals)
     .map(([seat, value]) => `<span>${seatLabel(seat, game)}: ${value}</span>`)
     .join("");
   const hands = Object.entries(snapshot.hand_counts)
-    .map(([seat, value]) => `<span>${seatLabel(seat, game)} hand: ${value}</span>`)
+    .map(([seat, value]) => `<span>${seatLabel(seat, game)} 手牌： ${value}</span>`)
     .join("");
   els.snapshotView.innerHTML = `
     <div class="stat-line">${life}${hands}</div>
-    ${zoneGroup("Battlefield", snapshot.battlefield, game)}
-    ${zoneGroup("Known hand", snapshot.known_hands, game)}
-    ${zoneGroup("Graveyard", snapshot.graveyards, game)}
-    ${flatZone("Stack", snapshot.stack)}
-    ${flatZone("Exile", snapshot.exile)}
+    ${zoneGroup("战场", snapshot.battlefield, game)}
+    ${zoneGroup("已知手牌", snapshot.known_hands, game)}
+    ${zoneGroup("坟场", snapshot.graveyards, game)}
+    ${flatZone("堆叠", snapshot.stack)}
+    ${flatZone("放逐区", snapshot.exile)}
   `;
 }
 
 function zoneGroup(title, groups, game) {
   const entries = Object.entries(groups || {});
-  if (!entries.length) return `<div class="zone"><h3>${title}</h3><p class="muted">None</p></div>`;
+  if (!entries.length) return `<div class="zone"><h3>${title}</h3><p class="muted">无</p></div>`;
   return `<div class="zone"><h3>${title}</h3>${entries.map(([seat, cards]) => `
     <div class="seat-group">
       <div class="seat-name">${seatLabel(seat, game)}</div>
-      <div class="cards">${cards.map(cardPill).join("") || '<span class="muted">None</span>'}</div>
+      <div class="cards">${cards.map(cardPill).join("") || '<span class="muted">无</span>'}</div>
     </div>
   `).join("")}</div>`;
 }
@@ -6231,12 +5857,12 @@ function renderAnalysis(analysis, parserEvidence, logStats) {
     <p>${escapeHtml(analysis.game_summary)}</p>
     ${renderLogStats(logStats)}
     ${renderParserEvidence(parserEvidence)}
-    <h3>Pivotal moments</h3>
+    <h3>关键时刻</h3>
     <ol class="pivots">${analysis.pivotal_moments.map((pivot) => `
       <li>
-        <strong>${turnLabel(pivot.turn)} ${escapeHtml(pivot.category)}</strong>
+        <strong>${turnLabel(pivot.turn)} ${escapeHtml(labelZh(pivot.category))}</strong>
         <span>${escapeHtml(pivot.summary)}</span>
-        <small>score ${pivot.score}, ${escapeHtml(pivot.confidence)}</small>
+        <small>评分 ${pivot.score}, ${escapeHtml(labelZh(pivot.confidence))}</small>
         ${evidenceDetails(pivot.evidence)}
       </li>
     `).join("")}</ol>
@@ -6247,24 +5873,24 @@ function renderLogStats(stats) {
   if (!stats || !Array.isArray(stats.seats)) return "";
   const rows = stats.seats.map((seat) => `
     <div class="log-stat-row">
-      <strong>${escapeHtml(seat.label || `Seat ${seat.seat_id}`)}</strong>
-      <span>${escapeHtml(`${seat.cards_drawn || 0} draws`)}</span>
-      <span>${escapeHtml(`${seat.spells_cast || 0} spells`)}</span>
-      <span>${escapeHtml(`${seat.lands_played || 0} lands`)}</span>
-      <span>${escapeHtml(`${seat.mulligan_choices || 0} mulligans`)}</span>
-      <span>${escapeHtml(`life ${emptyStat(seat.first_life_total)} -> ${emptyStat(seat.last_life_total)}`)}</span>
+      <strong>${escapeHtml(labelZh(seat.label || `座位 ${seat.seat_id}`))}</strong>
+      <span>${escapeHtml(`${seat.cards_drawn || 0} 次抓牌`)}</span>
+      <span>${escapeHtml(`${seat.spells_cast || 0} 次施法`)}</span>
+      <span>${escapeHtml(`${seat.lands_played || 0} 次下地`)}</span>
+      <span>${escapeHtml(`${seat.mulligan_choices || 0} 次调度`)}</span>
+      <span>${escapeHtml(`生命 ${emptyStat(seat.first_life_total)} -> ${emptyStat(seat.last_life_total)}`)}</span>
     </div>
   `).join("");
   const limitations = Array.isArray(stats.limitations)
     ? stats.limitations.map((item) => `<small>${escapeHtml(item)}</small>`).join("")
     : "";
   return `
-    <h3>Log-derived game stats</h3>
+    <h3>日志中的对局统计</h3>
     <div class="log-stats">
       ${(stats.first_active_label || stats.winner_label) ? `
         <div class="log-stat-row summary">
-          ${stats.first_active_label ? `<span>First active: ${escapeHtml(stats.first_active_label)}</span>` : ""}
-          ${stats.winner_label ? `<span>Winner: ${escapeHtml(stats.winner_label)}</span>` : ""}
+          ${stats.first_active_label ? `<span>先手： ${escapeHtml(labelZh(stats.first_active_label))}</span>` : ""}
+          ${stats.winner_label ? `<span>胜者： ${escapeHtml(labelZh(stats.winner_label))}</span>` : ""}
         </div>
       ` : ""}
       ${rows}
@@ -6280,19 +5906,19 @@ function emptyStat(value) {
 function renderParserEvidence(evidence) {
   if (!evidence) return "";
   const counts = [
-    `${evidence.reduced_timeline_events || 0} reduced events`,
-    `${evidence.snapshots || 0} snapshots`,
-    `${evidence.combat_events || 0} combat events`,
-    `${evidence.combat_snapshot_cards || 0} combat-labeled cards`,
-    `${evidence.damage_assignment_cards || 0} damage-assignment cards`,
+    `${evidence.reduced_timeline_events || 0} 个归纳事件`,
+    `${evidence.snapshots || 0} 个快照`,
+    `${evidence.combat_events || 0} 个战斗事件`,
+    `${evidence.combat_snapshot_cards || 0} 张带战斗标记的牌`,
+    `${evidence.damage_assignment_cards || 0} 张含伤害分配的牌`,
   ];
   const warnings = evidence.warnings || [];
   return `
-    <h3>Parser confidence</h3>
+    <h3>解析证据覆盖</h3>
     <div class="parser-evidence">
-      <strong>${escapeHtml(evidence.coverage_level || "unknown")} coverage</strong>
+      <strong>${escapeHtml(labelZh(evidence.coverage_level || "unknown"))} 覆盖</strong>
       <span>${counts.map((item) => escapeHtml(item)).join(" | ")}</span>
-      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">No parser evidence warnings.</p>'}
+      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">暂无解析证据警告。</p>'}
     </div>
   `;
 }
@@ -6314,17 +5940,17 @@ function renderExternalEvidence(artifacts) {
     const notes = corroboration.notes || [];
     return `
       <div class="artifact">
-        <strong>Attached: ${escapeHtml(artifact.source_type || "external replay")}</strong>
-        <span>${escapeHtml(corroboration.status || "not checked")} (${escapeHtml(artifact.confidence || "unknown")})</span>
+        <strong>已关联： ${escapeHtml(labelZh(artifact.source_type || "外部回放"))}</strong>
+        <span>${escapeHtml(labelZh(corroboration.status || "未检查"))} (${escapeHtml(labelZh(artifact.confidence || "unknown"))})</span>
         <small>${escapeHtml(artifact.source_url || "")}</small>
-        <small>${summary.log_characters || 0} replay log characters, ${summary.deck_count || 0} deck payload(s)</small>
-        ${deckNames.length ? `<small>Decks: ${deckNames.map((name) => escapeHtml(name)).join(", ")}</small>` : ""}
+        <small>${summary.log_characters || 0} 个回放日志字符， ${summary.deck_count || 0} 份牌表数据</small>
+        ${deckNames.length ? `<small>牌表： ${deckNames.map((name) => escapeHtml(name)).join(", ")}</small>` : ""}
         ${replayDiagnosticsBlock(schema, parseDiagnostics)}
         ${notes.length ? `<ul>${notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul>` : ""}
-        ${comparisonBlock("Confirmed by both", comparison.confirmed_by_both)}
-        ${comparisonBlock("Arena log only", comparison.arena_log_only)}
-        ${comparisonBlock("Untapped replay only", comparison.untapped_replay_only)}
-        ${comparisonBlock("Conflict", comparison.conflicts)}
+        ${comparisonBlock("两边均已确认", comparison.confirmed_by_both)}
+        ${comparisonBlock("仅 Arena 日志", comparison.arena_log_only)}
+        ${comparisonBlock("仅 Untapped 回放", comparison.untapped_replay_only)}
+        ${comparisonBlock("证据冲突", comparison.conflicts)}
       </div>
     `;
   }).join("");
@@ -6339,13 +5965,13 @@ function replayDiagnosticsBlock(schema, parseDiagnostics) {
   const matchIds = parseDiagnostics.match_ids || [];
   return `
     <details class="artifact-diagnostics">
-      <summary>Replay import diagnostics</summary>
-      <small>Schema: ${escapeHtml(schema.schema_name || "unknown")} (${schema.valid ? "valid" : "not validated"})</small>
-      <small>Parser: ${escapeHtml(parseDiagnostics.status || "unknown")} | ${parseDiagnostics.game_count || 0} game(s), ${parseDiagnostics.json_entries || 0} JSON event(s)</small>
-      ${matchIds.length ? `<small>Replay match IDs: ${matchIds.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
-      ${payloadKeys.length ? `<small>Payload keys: ${payloadKeys.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
-      ${missingOptional.length ? `<small>Missing optional fields: ${missingOptional.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
-      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">No replay import warnings.</p>'}
+      <summary>回放导入诊断</summary>
+      <small>格式： ${escapeHtml(schema.schema_name || "未知")} (${schema.valid ? "有效" : "未验证"})</small>
+      <small>解析器： ${escapeHtml(labelZh(parseDiagnostics.status || "unknown"))} | ${parseDiagnostics.game_count || 0} 局对局, ${parseDiagnostics.json_entries || 0} 个 JSON 事件</small>
+      ${matchIds.length ? `<small>回放对局 ID： ${matchIds.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
+      ${payloadKeys.length ? `<small>数据字段： ${payloadKeys.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
+      ${missingOptional.length ? `<small>缺少的可选字段： ${missingOptional.map((item) => escapeHtml(item)).join(", ")}</small>` : ""}
+      ${warnings.length ? `<ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : '<p class="muted">回放导入无警告。</p>'}
     </details>
   `;
 }
@@ -6364,7 +5990,7 @@ function evidenceDetails(items) {
   if (!items || !items.length) return "";
   return `
     <details class="evidence">
-      <summary>Evidence</summary>
+      <summary>证据</summary>
       <ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
     </details>
   `;
@@ -6393,14 +6019,14 @@ function downloadBase64File(filename, encoded, contentType = "application/octet-
 
 function renderTimeline(events) {
   if (!events.length) {
-    els.timelineView.innerHTML = '<div class="empty">No reduced timeline events found.</div>';
+    els.timelineView.innerHTML = '<div class="empty">未找到归纳后的时间线事件。</div>';
     return;
   }
   state.selectedTimelineEventKey = null;
   els.timelineView.innerHTML = events.map((event, index) => {
     const snapshotIndex = snapshotIndexForEvent(event);
     const eventKey = `${event.entry_index}-${index}`;
-    const ariaLabel = `Show board near ${turnLabel(event.turn)} ${event.kind}: ${event.summary}`;
+    const ariaLabel = t("review.timeline_jump", {turn: turnLabel(event.turn), kind: labelZh(event.kind), summary: event.summary});
     return `
     <button type="button"
       class="timeline-event ${classToken(event.kind)}"
@@ -6409,7 +6035,7 @@ function renderTimeline(events) {
       aria-label="${escapeHtml(ariaLabel)}">
       <div class="event-time">${turnLabel(event.turn)}</div>
       <div class="event-body">
-        <strong>${escapeHtml(event.kind)}</strong>
+        <strong>${escapeHtml(labelZh(event.kind))}</strong>
         <span>${escapeHtml(event.summary)}</span>
         ${event.card_name ? `<small>${escapeHtml(event.card_name)}</small>` : ""}
       </div>
@@ -6451,18 +6077,20 @@ function markSelectedTimelineEvent(eventKey) {
 }
 
 function clearGameViews(message) {
-  els.gameTitle.textContent = "No game loaded";
+  state.selectedGame = null;
+  els.gameTitle.textContent = t("review.no_game");
   els.gameMeta.textContent = "";
   els.snapshotSelect.innerHTML = "";
   els.snapshotSelect.disabled = true;
   els.snapshotView.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`;
   els.analysisView.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`;
+  renderAIAnalysis();
   els.privacyPreview.innerHTML = "";
   if (els.downloadReplayLink) {
     els.downloadReplayLink.classList.add("empty");
-    els.downloadReplayLink.innerHTML = "Pick a game to see its replay link.";
+    els.downloadReplayLink.textContent = t("export.replay_empty");
   }
-  els.untappedReplayHelper.innerHTML = '<div class="empty">Select a game to see replay match hints.</div>';
+  els.untappedReplayHelper.innerHTML = '<div class="empty">选择一局查看回放匹配线索。</div>';
   els.externalEvidenceView.innerHTML = "";
   els.timelineView.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`;
   els.exportPacketButton.disabled = true;
@@ -6473,6 +6101,7 @@ function clearGameViews(message) {
 
 loadDefaultPaths();
 loadSavedReviews();
+pollLiveImport();
 loadMeta();
 loadReadiness();
 loadSeasonBackups();
@@ -6745,7 +6374,6 @@ body[data-workflow-view="dashboard"] .workflow-panel[data-workflow-panel~="dashb
 body[data-workflow-view="import"] .workflow-panel[data-workflow-panel~="import"],
 body[data-workflow-view="review"] .workflow-panel[data-workflow-panel~="review"],
 body[data-workflow-view="download"] .workflow-panel[data-workflow-panel~="download"],
-body[data-workflow-view="removal"] .workflow-panel[data-workflow-panel~="removal"],
 body[data-workflow-view="settings"] .workflow-panel[data-workflow-panel~="settings"] {
   display: flex !important;
 }
@@ -6778,6 +6406,118 @@ body[data-workflow-view="download"] .topbar-download {
   gap: 12px;
   flex-wrap: wrap;
 }
+
+.ai-analysis-card .pane-head { align-items: center; }
+.ai-analysis-button { padding: 6px 12px; }
+.ai-analysis-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+#ai-analysis-panel[hidden] { display: none; }
+#ai-analysis-title { margin: 0; }
+.ai-analysis-result {
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.ai-analysis-result:empty { display: none; }
+.ai-analysis-result > :first-child { margin-top: 0; }
+.ai-analysis-result > :last-child { margin-bottom: 0; }
+.ai-analysis-result :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.25em 0 .4em;
+  font-size: 1.13em;
+  line-height: 1.4;
+  letter-spacing: normal;
+}
+.ai-analysis-result :is(p, ul, ol, blockquote, pre, .ai-markdown-table) { margin: .65em 0; }
+.ai-analysis-result :is(ul, ol) { padding-inline-start: 1.5em; }
+.ai-analysis-result li + li { margin-top: .25em; }
+.ai-analysis-result a { color: var(--accent); text-decoration: underline; }
+.ai-analysis-result blockquote {
+  margin-inline: 0;
+  padding-inline-start: .8em;
+  border-inline-start: 2px solid var(--brand);
+  color: var(--muted);
+}
+.ai-analysis-result :is(code, pre) { background: var(--panel-2); border-radius: 4px; }
+.ai-analysis-result code { padding: .1em .3em; }
+.ai-analysis-result pre { overflow: auto; padding: .7em .9em; }
+.ai-analysis-result pre code { padding: 0; }
+.ai-analysis-result .ai-markdown-table { overflow-x: auto; }
+.ai-analysis-result table { width: 100%; border-collapse: collapse; }
+.ai-analysis-result :is(th, td) { padding: .45em .6em; border: 1px solid var(--line); }
+.ai-analysis-result th { text-align: start; background: var(--panel-2); }
+.ai-card-name {
+  color: var(--accent);
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.ai-card-name:hover, .ai-card-name:focus-visible { text-decoration-style: solid; }
+.ai-card-preview {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  display: grid;
+  width: min(270px, calc(100vw - 20px));
+  max-height: calc(100dvh - 20px);
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--panel);
+  font-size: 12px;
+  box-shadow: var(--shadow);
+}
+.ai-card-preview[hidden] { display: none; }
+.ai-card-preview-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  line-height: 1.3;
+}
+.ai-card-preview-header strong { font-size: 14px; }
+.ai-card-cost { white-space: nowrap; }
+.ai-card-art {
+  display: grid;
+  place-items: center;
+  height: min(134px, 26dvh);
+  background: var(--bg);
+  color: var(--muted);
+}
+.ai-card-art img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.ai-card-preview-details {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px 10px;
+  white-space: pre-line;
+}
+.ai-card-preview-details > strong { color: var(--muted); }
+.ai-card-symbol {
+  display: inline-block;
+  min-width: 1.3em;
+  margin-inline: .06em;
+  padding-inline: .19em;
+  border-radius: 999px;
+  color: #171a21;
+  background: #c4c2c8;
+  font-size: .9em;
+  font-weight: 700;
+  text-align: center;
+}
+.ai-card-symbol[data-symbol="W"] { background: #f4ecc9; }
+.ai-card-symbol[data-symbol="U"] { background: #b4dcf2; }
+.ai-card-symbol[data-symbol="B"] { background: #bebabf; }
+.ai-card-symbol[data-symbol="R"] { background: #f1afa0; }
+.ai-card-symbol[data-symbol="G"] { background: #afd2b4; }
 
 .muted, .meta { color: var(--muted); }
 .meta { font-size: 12.5px; }
@@ -6854,514 +6594,6 @@ button:disabled {
   flex-wrap: wrap;
   gap: 8px;
 }
-
-/* ---------- Removal analytics ---------- */
-.removal-screen {
-  gap: 16px;
-}
-
-.removal-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 18px;
-}
-
-.removal-head p {
-  margin: 6px 0 6px;
-}
-
-.removal-status,
-#removal-status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-
-.removal-filters-card {
-  padding: 14px;
-  overflow: hidden;
-}
-
-/* One compact row: Search | Graph | Category | Archetype (timing below). */
-.removal-filters {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: flex-end;
-  justify-content: flex-start;
-  gap: 10px;
-  min-width: 0;
-  width: 100%;
-}
-
-.removal-filter-timing {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.removal-filter-timing[hidden] {
-  display: none;
-}
-
-/* Equal label stack so every control sits on the same baseline. */
-.removal-filters > .removal-search-field,
-.removal-filters > .removal-mode-control,
-.removal-filters > .removal-category-control,
-.removal-filters > .removal-archetype-field {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  flex: 0 0 auto;
-  min-width: 0;
-  margin: 0;
-}
-
-.removal-filters > .removal-search-field > span,
-.removal-filters > .removal-mode-control > span,
-.removal-filters > .removal-category-control > span,
-.removal-filters > .removal-archetype-field > span {
-  display: block;
-  margin-bottom: 5px;
-  line-height: 1.2;
-  min-height: 1.2em;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-/* Override global input { width:100% } — only wide enough for placeholder text. */
-.removal-filters .removal-search-field input[type="text"] {
-  width: 11.75rem;
-  max-width: 11.75rem;
-  min-width: 11.75rem;
-  box-sizing: border-box;
-}
-
-.removal-filters .removal-archetype-field select {
-  width: 9.5rem;
-  max-width: 9.5rem;
-  min-width: 9.5rem;
-  box-sizing: border-box;
-}
-
-.removal-filters .chip-row,
-.removal-filters .segmented-control {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 6px;
-  width: auto;
-}
-
-.removal-filters .chip-row button,
-.removal-filters .segmented-control button {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  min-height: 40px;
-}
-
-.segmented-control,
-.chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.segmented-control button,
-.chip-row button,
-.tiny-button {
-  font-family: inherit;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 750;
-  line-height: 1;
-  padding: 9px 10px;
-  cursor: pointer;
-}
-
-.segmented-control button.active,
-.chip-row button.active {
-  color: #fff;
-  background: var(--brand-soft);
-  border-color: rgba(124, 92, 255, 0.58);
-}
-
-.checkline {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 38px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.03);
-}
-
-.checkline input {
-  width: auto;
-}
-
-.removal-graph-card {
-  gap: 14px;
-}
-
-.removal-threat-chart {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-height: 260px;
-}
-
-.removal-threat-row {
-  display: grid;
-  grid-template-columns: minmax(190px, 1.1fr) minmax(220px, 2fr) minmax(66px, auto);
-  gap: 12px;
-  align-items: center;
-  width: 100%;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text);
-  padding: 8px 9px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.removal-threat-row:hover,
-.removal-threat-row.selected {
-  border-color: rgba(124, 92, 255, 0.45);
-  background: rgba(124, 92, 255, 0.09);
-}
-
-.threat-card {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.threat-card strong,
-.threat-card small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.threat-card small {
-  color: var(--muted);
-  font-size: 11.5px;
-}
-
-.threat-track {
-  height: 13px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  overflow: hidden;
-}
-
-.threat-fill {
-  display: block;
-  height: 100%;
-  min-width: 3px;
-  border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), #5b8bff);
-}
-
-.threat-fill.board_wipe {
-  background: linear-gradient(90deg, #ff7a90, #e3b85f);
-}
-
-.threat-fill.counterspell {
-  background: linear-gradient(90deg, #5b8bff, #61d0ff);
-}
-
-.threat-fill.bounce_tempo {
-  background: linear-gradient(90deg, #46c478, #61d0ff);
-}
-
-.threat-value {
-  justify-self: end;
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.removal-timing-strip {
-  display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 6px;
-  min-height: 58px;
-}
-
-.turn-risk {
-  position: relative;
-  min-width: 0;
-  min-height: 54px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--muted);
-  padding: 6px 5px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  overflow: hidden;
-  cursor: pointer;
-}
-
-.turn-risk:hover,
-.turn-risk.active {
-  border-color: rgba(124, 92, 255, 0.48);
-  color: var(--text);
-}
-
-.turn-risk:disabled {
-  cursor: default;
-  opacity: 0.45;
-}
-
-.turn-risk:disabled:hover {
-  border-color: var(--line);
-  color: var(--muted);
-}
-
-.turn-risk strong,
-.turn-risk small {
-  position: relative;
-  z-index: 1;
-}
-
-.turn-risk strong {
-  font-size: 11px;
-}
-
-.turn-risk small {
-  font-size: 10px;
-}
-
-.turn-risk-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(124, 92, 255, 0.22);
-}
-
-.removal-table-card {
-  min-height: 360px;
-}
-
-.removal-table-wrap {
-  overflow: auto;
-  max-height: 620px;
-}
-
-.removal-table {
-  width: 100%;
-  min-width: 820px;
-  border-collapse: collapse;
-}
-
-.removal-table th,
-.removal-table td {
-  padding: 9px 8px;
-  border-bottom: 1px solid var(--line);
-  text-align: left;
-  vertical-align: top;
-}
-
-.removal-table th {
-  color: var(--faint);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  white-space: nowrap;
-}
-
-.removal-row {
-  cursor: pointer;
-}
-
-.removal-row:hover,
-.removal-row.selected {
-  background: rgba(124, 92, 255, 0.1);
-}
-
-.removal-row td:first-child {
-  border-left: 3px solid transparent;
-  padding-left: 10px;
-}
-
-.removal-drawer-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(4, 8, 18, 0.56);
-}
-
-.removal-drawer-overlay[hidden] {
-  display: none;
-}
-
-.removal-drawer {
-  width: min(420px, calc(100vw - 24px));
-  height: 100%;
-  overflow: auto;
-  background: linear-gradient(180deg, var(--panel) 0%, #181f34 100%);
-  border-left: 1px solid var(--line);
-  box-shadow: -18px 0 40px rgba(0, 0, 0, 0.32);
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.mini-badge,
-.evidence-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  width: fit-content;
-  border-radius: 999px;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.4;
-}
-
-.mini-badge {
-  margin: 4px 3px 0 0;
-  color: var(--muted);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--line);
-}
-
-.evidence-badge.high,
-.evidence-badge.curated {
-  color: #dff8eb;
-  background: rgba(70, 196, 120, 0.16);
-  border: 1px solid rgba(70, 196, 120, 0.35);
-}
-
-.evidence-badge.medium {
-  color: #fff0c7;
-  background: rgba(227, 184, 95, 0.14);
-  border: 1px solid rgba(227, 184, 95, 0.35);
-}
-
-.evidence-badge.meta {
-  color: #d9edff;
-  background: rgba(91, 139, 255, 0.14);
-  border: 1px solid rgba(91, 139, 255, 0.35);
-}
-
-.evidence-badge.low {
-  color: var(--muted);
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--line);
-}
-
-.removal-card-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.removal-detail-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: flex-start;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 10px;
-}
-
-.removal-detail-head h3 {
-  font-size: 18px;
-}
-
-.removal-detail-title {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.detail-type {
-  color: var(--muted);
-  font-size: 12.5px;
-}
-
-.removal-detail-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.mana-cost {
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.oracle-text {
-  white-space: pre-wrap;
-  color: var(--muted);
-  margin: 0;
-}
-
-.badge-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.detail-stat-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.detail-stat {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.03);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.detail-stat span {
-  color: var(--faint);
-  font-size: 11px;
-  text-transform: uppercase;
-  font-weight: 800;
-}
-
-.detail-stat strong {
-  font-size: 15px;
-}
-
-.evidence-row {
-  border-top: 1px solid var(--line);
-  padding: 9px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.coach-actions { margin-bottom: 2px; }
 
 /* ---------- Forms ---------- */
 label {
@@ -7819,9 +7051,6 @@ details.meta-diagnostics > summary, details.meta-decklists > summary {
 /* ---------- Responsive ---------- */
 @media (max-width: 1100px) {
   .settings-grid { grid-template-columns: 1fr; }
-  .removal-filters {
-    flex-wrap: wrap;
-  }
 }
 
 @media (max-width: 920px) {
@@ -7838,11 +7067,6 @@ details.meta-diagnostics > summary, details.meta-decklists > summary {
   .step-label { display: none; }
   .stage { padding: 20px 16px 50px; }
   .dashboard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .removal-head { flex-direction: column; }
-  .removal-threat-row {
-    grid-template-columns: minmax(140px, 1.1fr) minmax(130px, 2fr) minmax(52px, auto);
-  }
-  .removal-timing-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .hero { flex-direction: column; align-items: flex-start; }
   .topbar { align-items: stretch; flex-direction: column; }
   .snapshot-control { width: 100%; }
@@ -7850,21 +7074,7 @@ details.meta-diagnostics > summary, details.meta-decklists > summary {
 }
 
 @media (max-width: 560px) {
-  .removal-threat-row { grid-template-columns: minmax(0, 1fr); }
-  .threat-value { justify-self: start; }
-}
-
-@media (max-width: 560px) {
   .dashboard-metrics { grid-template-columns: 1fr; }
-  .removal-filters,
-  .detail-stat-grid { grid-template-columns: 1fr; }
-  .segmented-control button,
-  .chip-row button { flex: 1 1 auto; }
-  .removal-timing-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .removal-drawer {
-    width: 100vw;
-    border-left: 0;
-  }
 }
 
 /* ---------- V2 refinements ---------- */
@@ -8047,6 +7257,38 @@ details.meta-diagnostics > summary, details.meta-decklists > summary {
   max-height: calc(100vh - 360px);
   overflow-y: auto;
 }
+.match-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .95fr) 5em 5em auto;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+}
+.match-row:hover, .match-row:focus-visible { border-color: var(--brand); background: var(--panel-3); }
+.match-time { font-variant-numeric: tabular-nums; }
+.match-queue, .match-turns { color: var(--muted); }
+.match-result { font-weight: 700; }
+.match-result.won { color: var(--accent); }
+.match-result.lost { color: var(--danger); }
+.match-arrow { color: var(--muted); font-size: 22px; line-height: 1; }
+.match-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; }
+.match-pagination[hidden] { display: none; }
+#log-history { margin-top: 14px; }
+#log-history summary { cursor: pointer; margin-bottom: 8px; }
+#log-history input { margin-bottom: 8px; }
+@media (max-width: 620px) {
+  .match-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 12px; }
+  .match-time { grid-row: 1; grid-column: 1; }
+  .match-queue { grid-row: 2; grid-column: 1; }
+  .match-result { grid-row: 1; grid-column: 2; }
+  .match-turns { grid-row: 2; grid-column: 2; }
+  .match-arrow { grid-row: span 2; grid-column: 3; }
+}
 /* Saved-reviews list scrolls without a visible scrollbar */
 .saved-list { scrollbar-width: none; -ms-overflow-style: none; padding-right: 0; }
 .saved-list::-webkit-scrollbar { width: 0; height: 0; }
@@ -8122,14 +7364,15 @@ LEGACY_INDEX_HTML = (
     )
     .replace(
         """        <div class="screen-head">
-          <h2>Settings</h2>
+          <h2>@@nav.settings@@</h2>
         </div>""",
         """        <div class="screen-head classic-settings-head">
-          <h2>Settings</h2>
-          <a class="classic-modern-link" href="/" title="Open the modern interface">Open modern interface</a>
+          <h2>@@nav.settings@@</h2>
+          <a class="classic-modern-link" href="/" title="@@nav.modern_title@@">@@nav.modern@@</a>
         </div>""",
     )
 )
+APP_JS = DEFAULT_LOCALE.browser_script() + APP_JS
 LEGACY_APP_JS = APP_JS
 LEGACY_STYLES_CSS_SOURCE = STYLES_CSS
 LEGACY_STYLES_CSS = LEGACY_STYLES_CSS_SOURCE + r"""
@@ -8185,53 +7428,30 @@ INDEX_HTML = (
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-kicker">Arena intelligence</span>
+          <span class="brand-kicker">@@app.subtitle@@</span>
           <h1>Replay Coach</h1>
         </div>
       </div>""",
     )
     .replace(
-        """          <div class="hero-text">
-            <h2>Coach my ranked BO1 Standard games</h2>
-            <p>Import your MTG Arena logs, review a game turn by turn, then download a packet to feed to a chatbot. Logs are archived automatically.</p>
-          </div>""",
-        """          <div class="hero-text">
-            <h2>Coach my ranked BO1 Standard games</h2>
-            <p>Import your MTG Arena logs, review a game turn by turn, then download a packet to feed to a chatbot. Logs are archived automatically.</p>
-          </div>""",
-    )
-    .replace(
         """        <div class="screen-head">
-          <h2>Settings</h2>
+          <h2>@@nav.settings@@</h2>
         </div>""",
         """        <div class="screen-head settings-head">
-          <h2>Settings</h2>
-          <a class="classic-ui-link" href="/classic" title="Open the preserved interface">Open classic interface</a>
+          <h2>@@nav.settings@@</h2>
+          <a class="classic-ui-link" href="/classic" title="@@nav.classic_title@@">@@nav.classic@@</a>
         </div>""",
-    )
-    .replace(
-        """          <div>
-            <h2>Removal Radar</h2>
-            <p>Top opponent interaction to expect in ranked BO1 Standard.</p>""",
-        """          <div>
-            <h2>Removal Radar</h2>
-            <p>Top opponent interaction to expect in ranked BO1 Standard.</p>""",
     )
     .replace(
         '<body data-workflow-view="dashboard">',
         '<body data-workflow-view="dashboard">\n'
-        '  <a class="skip-link" href="#main-stage">Skip to workspace</a>',
+        '  <a class="skip-link" href="#main-stage">@@app.skip@@</a>',
     )
     .replace('<aside class="sidebar">', '<header class="sidebar">')
     .replace('    </aside>\n\n    <section class="stage">', '    </header>\n\n    <section class="stage">')
     .replace('<section class="stage">', '<section id="main-stage" class="stage">')
     .replace('id="setup-status" class="setup-status"', 'id="setup-status" class="setup-status" aria-live="polite"')
     .replace('id="import-meta" class="meta"', 'id="import-meta" class="meta" aria-live="polite"')
-    .replace(
-        'id="saved-search" class="saved-search" type="text"',
-        'id="saved-search" class="saved-search" type="text" aria-label="Search saved reviews"',
-    )
-    .replace('id="removal-status" class="meta"', 'id="removal-status" class="meta" aria-live="polite"')
     .replace('<th>', '<th scope="col">')
 )
 
@@ -8249,44 +7469,10 @@ function syncModernNavigationState() {
   }
 }
 
-function syncModernToggleState() {
-  for (const button of document.querySelectorAll("[data-removal-mode], [data-removal-group]")) {
-    button.setAttribute("aria-pressed", button.classList.contains("active") ? "true" : "false");
-  }
-}
-
 for (const button of document.querySelectorAll(".workflow-step")) {
   button.addEventListener("click", syncModernNavigationState);
 }
-for (const control of document.querySelectorAll("#removal-mode-buttons, #removal-category-buttons")) {
-  control.setAttribute("role", "group");
-  control.addEventListener("click", () => queueMicrotask(syncModernToggleState));
-}
-
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !document.getElementById("removal-detail-overlay")?.hidden) {
-    document.getElementById("removal-drawer-close")?.click();
-  }
-  const row = event.target.closest?.(".removal-row");
-  if (row && (event.key === "Enter" || event.key === " ")) {
-    event.preventDefault();
-    row.click();
-  }
-});
-
-const modernRemovalObserver = new MutationObserver(() => {
-  for (const row of document.querySelectorAll(".removal-row")) {
-    row.tabIndex = 0;
-    row.setAttribute("role", "button");
-    const cardName = row.querySelector("strong")?.textContent?.trim();
-    if (cardName) row.setAttribute("aria-label", `Inspect removal details for ${cardName}`);
-  }
-  syncModernToggleState();
-});
-modernRemovalObserver.observe(document.getElementById("removal-card-table"), {childList: true, subtree: true});
-
 syncModernNavigationState();
-syncModernToggleState();
 """
 
 STYLES_CSS += r"""
@@ -8530,7 +7716,7 @@ body::before {
   text-transform: uppercase;
 }
 .section-eyebrow { margin-bottom: 6px; color: var(--accent); }
-.screen-head h2, .removal-head h2 { font-size: clamp(25px, 2.4vw, 35px); letter-spacing: -0.04em; }
+.screen-head h2 { font-size: clamp(25px, 2.4vw, 35px); letter-spacing: -0.04em; }
 
 .card,
 .panel,
@@ -8705,8 +7891,7 @@ body:not([data-game-selected]) .game-picker .game-list { grid-template-columns: 
 .artifact,
 .meta-decklist,
 .readiness-row,
-.packet-breakdown > div,
-.detail-stat {
+.packet-breakdown > div {
   border-color: var(--line);
   background: rgba(255, 255, 255, 0.03);
 }
@@ -8726,24 +7911,22 @@ body:not([data-game-selected]) .game-picker .game-list { grid-template-columns: 
   body[data-game-selected][data-workflow-view="review"] .review-main {
     display: grid;
     grid-template-columns: minmax(0, .86fr) minmax(0, 1.14fr);
+    grid-template-areas:
+      "ai board"
+      "analysis board"
+      "timeline board";
     align-items: start;
     gap: 20px;
   }
-  body[data-game-selected][data-workflow-view="review"] .review-main > .panel:nth-child(1) {
-    grid-column: 1;
-    grid-row: 1;
-  }
-  body[data-game-selected][data-workflow-view="review"] .review-main > .panel:nth-child(2) {
+  .review-main > .ai-analysis-card { grid-area: ai; }
+  .review-main > .review-analysis-card { grid-area: analysis; }
+  .review-main > .timeline-panel { grid-area: timeline; }
+  .review-main > .review-board-card {
+    grid-area: board;
     position: sticky;
     top: 91px;
-    grid-column: 2;
-    grid-row: 1 / span 2;
     max-height: calc(100vh - 116px);
     overflow: auto;
-  }
-  body[data-game-selected][data-workflow-view="review"] .review-main > .panel:nth-child(3) {
-    grid-column: 1;
-    grid-row: 2;
   }
 }
 
@@ -8756,33 +7939,7 @@ body[data-workflow-view="download"] .download-card { grid-column: 1 / -1; }
 .untapped-card { min-height: 100%; }
 .attach-badge { border-radius: 999px; background: rgba(100,223,178,.12); color: var(--accent); }
 
-.removal-head { padding: 0 2px 2px; align-items: center; }
-.removal-head p { font-size: 14px; }
-.removal-filters-card { background: rgba(20, 22, 29, 0.9); }
-.segmented-control, .chip-row { padding: 3px; border: 1px solid var(--line); border-radius: 12px; background: rgba(4,5,8,.28); }
-.segmented-control button, .chip-row button, .tiny-button {
-  min-height: 34px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-}
-.segmented-control button.active, .chip-row button.active {
-  border: 0;
-  color: #171221;
-  background: #b8a5ff;
-  box-shadow: 0 5px 15px rgba(109,80,219,.25);
-}
-.threat-track { height: 9px; background: rgba(255,255,255,.055); }
-.threat-fill { background: linear-gradient(90deg, #7257dd, #aa91ff 58%, #64dfb2); }
-.removal-threat-row { border-radius: 12px; }
-.removal-threat-row:hover, .removal-threat-row.selected { border-color: rgba(155,124,255,.32); background: rgba(155,124,255,.06); }
-.removal-table th { position: sticky; top: 0; z-index: 1; background: #14161d; }
-.removal-table td, .removal-table th { border-color: var(--line); }
-.removal-row:hover, .removal-row.selected { background: rgba(155,124,255,.065); }
-.turn-risk { border-radius: 11px; background: rgba(255,255,255,.025); }
-
 .settings-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 0 2px 2px; }
-body[data-workflow-view="removal"] .stage,
 body[data-workflow-view="settings"] .stage { padding-top: clamp(18px, 2vw, 28px); }
 .classic-ui-link {
   display: inline-flex;
@@ -8808,9 +7965,6 @@ body[data-workflow-view="settings"] .stage { padding-top: clamp(18px, 2vw, 28px)
   .settings-grid > .card:nth-child(2),
   .settings-grid > .card:nth-child(4) { grid-column: span 7; }
 }
-
-.removal-drawer-overlay { backdrop-filter: blur(9px); background: rgba(0,0,0,.58); }
-.removal-drawer { border-left-color: var(--line-2); background: #111319; box-shadow: -30px 0 80px rgba(0,0,0,.45); }
 
 .import-progress {
   border-radius: 15px;

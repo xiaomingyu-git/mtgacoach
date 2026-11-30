@@ -11,7 +11,7 @@ from mtga_replay_coach.log_parser import (
     GameSummary,
     TimelineEvent,
 )
-from mtga_replay_coach.reducer import ZONE_NAMES
+from mtga_replay_coach.reducer import ZONE_NAMES, arena_damage_type
 
 
 @dataclass
@@ -344,6 +344,8 @@ class BoardStateBuilder:
             if source_id is None or source_id not in self.objects:
                 continue
             details = _details_map(annotation)
+            if arena_damage_type(details) != "combat":
+                continue
             targets = _int_values(annotation.get("affectedIds"))
             amounts = _damage_amounts(details.get("damage"), len(targets))
             for target_id, amount in zip(targets, amounts):

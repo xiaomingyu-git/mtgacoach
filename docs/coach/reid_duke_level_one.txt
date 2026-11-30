@@ -1,0 +1,44 @@
+Reid Duke — Level One 策略笔记
+
+供 MTG Arena Standard BO1 赛后复盘参考。以下是根据课程整理的策略要点和复盘问题。课程原文及全部章节见 Wizards of the Coast 的官方目录。
+https://magic.wizards.com/en/news/feature/level-one-full-course-2015-10-05
+
+攻守角色
+
+判断谁需要在接下来几回合主动施压，谁更愿意拖长比赛。看双方的伤害速度、场上威胁、手牌资源和长期优势。角色会随交换或新威胁改变。复盘时指出哪次行动或哪一回合改变了双方的计划。
+https://magic.wizards.com/en/news/feature/role-assignment-2015-01-05
+
+构筑调度
+
+用当时看到的起手、先后手和自己套牌的计划评估留牌。看前两三回合能否按费用和颜色出牌，缺哪种资源才能让手牌运转，以及少一张牌会付出什么代价。对手套牌未知时，用不同对局速度检验留牌的下限。调度的具体操作规则查同目录的官方综合规则第 103 节。
+https://magic.wizards.com/en/news/feature/mulligans-part-iii-constructed-2015-06-29
+
+出牌顺序
+
+先想清楚整回合安排，再比较落地、攻击、施放和留费的顺序。能取得新信息的行动通常可以提前，暴露手中计划的行动可以延后。复盘时说明调整顺序究竟多保留了哪个选择，并检查改动后还剩哪些颜色的法术力。
+https://magic.wizards.com/en/news/feature/sequencing-2015-02-16
+
+节奏与资源
+
+比较这回合用法术力发展场面、干扰对手或补手牌的机会成本。看新获得的牌来不来得及用，以及暂时领先能否转化成攻击、交换或更安全的下一回合。结合实际压力判断留费是否划算。
+https://magic.wizards.com/en/news/feature/tempo-2015-07-20
+
+攻击与阻挡
+
+用宣告前的场面比较能攻击或阻挡的生物、可能的交换、生命变化和对手反击。复盘漏攻或漏挡时，具体指出哪些生物应参战、在什么步骤保留响应窗口，以及战斗后的盘面。把未知战斗戏法写成条件。
+https://magic.wizards.com/en/news/feature/attacking-and-blocking-2014-11-10
+
+解牌与反击
+
+先把我方有限的回答和对手已知的威胁配对。决定现在交一张解牌，还是留给其他手段难以处理的威胁。判断漏反击时，核实对方咒语仍在堆叠上、我方能支付费用、目标符合牌文，以及放行后有没有别的应对办法。
+https://magic.wizards.com/en/news/feature/line-theory-2015-03-23
+https://magic.wizards.com/en/news/feature/permission-spells-2015-08-17
+
+领先与落后
+
+领先时找最可能被翻盘的路径，并比较防守它要放弃多少压力。落后时找能让自己多活一回合或保留翻盘机会的行动。提到可能的救命牌时，说清楚它何时能施放、具体解哪项威胁、还剩哪些问题。
+https://magic.wizards.com/en/news/feature/playing-ahead-playing-behind-2015-03-30
+
+应用到单局复盘
+
+挑两三个会影响本局计划的决策。每处先说明回合、阶段、当时已知信息和实际行动，再给出一条可行或有条件的替代打法及其取舍。观察到的事实以 Coach Packet 为准，牌文和合法性用官方规则核对。最后提炼一个类似局面可以沿用的判断方法。证据不全时明确说明缺了什么。

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-APP_ROOT = PACKAGE_DIR.parent.parent
+_data_root = os.environ.get("REPLAYCOACH_HOME")
+APP_ROOT = Path(_data_root).resolve() if _data_root else PACKAGE_DIR.parent.parent
 WORKSPACE_ROOT = APP_ROOT.parent
 
 DEFAULT_CACHE_DIR = APP_ROOT / ".cache"

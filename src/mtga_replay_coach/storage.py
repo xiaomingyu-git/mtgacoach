@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from mtga_replay_coach.log_parser import parse_arena_timestamp
 from mtga_replay_coach.paths import DEFAULT_STORAGE_PATH
 from mtga_replay_coach.versioning import (
     PARSER_CONTRACT_VERSION,
@@ -21,7 +22,7 @@ from mtga_replay_coach.versioning import (
 
 JSON_COMPRESSION_LEVEL = 6
 STORED_JSON_MARKER = "{}"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,7 @@ class ReviewStore:
                     detail,
                     detail_sha256,
                 )
+            _prune_game_ai_reports(connection)
             _clear_removal_analytics_tables(connection)
 
     def update_import_payload(self, import_id: str, import_payload: dict[str, Any]) -> None:
@@ -852,12 +854,12 @@ class ReviewStore:
         result_text = str(result or "").strip().casefold()
         if query_text:
             clauses.append(
-                "(games.match_id LIKE ? OR games.queue LIKE ? OR imports.source_path LIKE ?)"
+                "(match_id LIKE ? OR queue LIKE ? OR source_path LIKE ? OR played_at LIKE ?)"
             )
             pattern = f"%{query_text}%"
-            params.extend([pattern, pattern, pattern])
+            params.extend([pattern] * 4)
         if result_text in {"won", "lost", "draw", "unknown"}:
-            clauses.append("LOWER(games.result) = ?")
+            clauses.append("LOWER(result) = ?")
             params.append(result_text)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         sql = f"""
@@ -879,6 +881,10 @@ class ReviewStore:
                     games.reprocessed_at,
                     imports.created_at,
                     imports.source_path,
+                    COALESCE(
+                        arena_match_time(json_extract(imports.payload_json, '$.games[' || games.game_index || '].last_timestamp')),
+                        arena_match_time(json_extract(imports.payload_json, '$.games[' || games.game_index || '].first_timestamp'))
+                    ) AS played_at,
                     (
                         SELECT COUNT(*)
                         FROM external_replay_artifacts
@@ -898,14 +904,13 @@ class ReviewStore:
                     ) AS archived_version_count
                 FROM games
                 JOIN imports ON imports.import_id = games.import_id
-                {where}
             ),
             ranked AS (
                 SELECT
                     *,
                     ROW_NUMBER() OVER (
                         PARTITION BY CASE
-                            WHEN TRIM(COALESCE(match_id, '')) != '' THEN match_id
+                            WHEN TRIM(COALESCE(match_id, '')) != '' AND match_id NOT GLOB 'unknown-[0-9]*' THEN match_id
                             ELSE import_id || ':' || game_index
                         END
                         ORDER BY
@@ -918,23 +923,25 @@ class ReviewStore:
                             game_index DESC
                     ) AS canonical_rank
                 FROM candidates
+                {where}
             )
             SELECT *, COUNT(*) OVER () AS total_count
             FROM ranked
             WHERE canonical_rank = 1
-            ORDER BY created_at DESC, import_id DESC, game_index DESC
+            ORDER BY julianday(played_at) DESC, created_at DESC, import_id DESC, game_index DESC
             LIMIT ? OFFSET ?
         """
         with self._connection() as connection:
+            connection.create_function("arena_match_time", 1, _library_match_time, deterministic=True)
             rows = connection.execute(
                 sql,
-                [*params, PARSER_CONTRACT_VERSION, cap, skip],
+                [PARSER_CONTRACT_VERSION, *params, cap, skip],
             ).fetchall()
             count_probe = None
             if not rows and skip:
                 count_probe = connection.execute(
                     sql,
-                    [*params, PARSER_CONTRACT_VERSION, 1, 0],
+                    [PARSER_CONTRACT_VERSION, *params, 1, 0],
                 ).fetchone()
         games = []
         total = int(count_probe["total_count"] or 0) if count_probe is not None else 0
@@ -1240,6 +1247,7 @@ class ReviewStore:
                 (import_id,),
             ).fetchall()
             connection.execute("DELETE FROM imports WHERE import_id = ?", (import_id,))
+            _prune_game_ai_reports(connection)
             connection.execute("DELETE FROM llm_exports WHERE import_id = ?", (import_id,))
             _clear_removal_analytics_tables(connection)
             connection.execute(
@@ -1340,6 +1348,7 @@ class ReviewStore:
             ).fetchall()
             connection.execute("DELETE FROM external_replay_artifacts")
             connection.execute("DELETE FROM llm_exports")
+            connection.execute("DELETE FROM game_ai_reports")
             connection.execute("DELETE FROM games")
             connection.execute("DELETE FROM imports")
             connection.execute("DELETE FROM raw_log_archives")
@@ -1370,6 +1379,31 @@ class ReviewStore:
                 "raw_log_archives": len(archive_rows),
             },
         }
+
+    def get_game_ai_report(self, match_id: str) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT report_markdown FROM game_ai_reports WHERE match_id = ?", (match_id,)
+            ).fetchone()
+        return row["report_markdown"] if row else None
+
+    def save_game_ai_report(self, match_id: str, report: str) -> str | None:
+        """Keep the first completed report, if the match is still in the library."""
+        if not report.strip():
+            raise ValueError("Cannot save an empty AI report.")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO game_ai_reports(match_id, report_markdown, created_at)
+                SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM games WHERE match_id = ?)
+                ON CONFLICT(match_id) DO NOTHING
+                """,
+                (match_id, report, _utc_now(), match_id),
+            )
+            row = connection.execute(
+                "SELECT report_markdown FROM game_ai_reports WHERE match_id = ?", (match_id,)
+            ).fetchone()
+        return row["report_markdown"] if row else None
 
     def get_game(self, import_id: str, selector: str) -> StoredGame | None:
         with self._connection() as connection:
@@ -2381,6 +2415,18 @@ class ReviewStore:
             _ensure_column(connection, "games", "reprocessed_at", "TEXT")
             _create_game_version_schema(connection)
             return
+        if target_version == 6:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS game_ai_reports(
+                    match_id TEXT PRIMARY KEY NOT NULL,
+                    report_markdown TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_games_match_id ON games(match_id)")
+            return
         raise RuntimeError(f"No migration is registered for schema {target_version}.")
 
     def _drop_legacy_schema(self, connection: sqlite3.Connection) -> None:
@@ -2411,6 +2457,26 @@ class ReviewStore:
                 yield connection
         finally:
             connection.close()
+
+
+def _prune_game_ai_reports(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        DELETE FROM game_ai_reports
+        WHERE NOT EXISTS (SELECT 1 FROM games WHERE games.match_id = game_ai_reports.match_id)
+        """
+    )
+
+
+def _library_match_time(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        parsed = parse_arena_timestamp(text)
+    return parsed.astimezone().isoformat(timespec="milliseconds") if parsed else None
 
 
 def _utc_now() -> str:

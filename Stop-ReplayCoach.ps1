@@ -1,4 +1,4 @@
-# Stop Replay Coach server AND its console window(s).
+﻿# Stop Replay Coach server AND its console window(s).
 # Killing only the Python listener leaves the old CMD on "Press any key to continue".
 # This walks up to the launcher cmd.exe and taskkill /T's that tree.
 
@@ -59,7 +59,7 @@ function Stop-ProcessTree([int]$RootId, $protected) {
     if ($protected.ContainsKey($RootId)) { return }
     # /T kills the whole tree so the console never reaches `pause`.
     & taskkill.exe /F /T /PID $RootId 2>$null | Out-Null
-    Write-Host "  closed process tree PID $RootId"
+    Write-Host "  已关闭进程树，PID $RootId"
 }
 
 $protected = Get-ProtectedProcessIds
@@ -101,7 +101,7 @@ try {
 } catch {}
 
 if ($roots.Count -eq 0) {
-    Write-Host "  no Replay Coach process found on port $Port"
+    Write-Host "  端口 $Port 上没有找到 ReplayCoach 进程"
 } else {
     foreach ($root in $roots) {
         Stop-ProcessTree -RootId $root -protected $protected

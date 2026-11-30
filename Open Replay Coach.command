@@ -13,7 +13,7 @@ is_supported_python() {
 python_bin=${REPLAY_COACH_PYTHON:-}
 if [[ -n $python_bin ]]; then
   if ! is_supported_python "$python_bin"; then
-    print -u2 -- "REPLAY_COACH_PYTHON must point to a working Python 3.11+ interpreter."
+    print -u2 -- "REPLAY_COACH_PYTHON 必须指向可用的 Python 3.11 或更新版本。"
     exit 1
   fi
 else
@@ -24,7 +24,7 @@ else
     fi
   done
   if [[ -z $python_bin ]]; then
-    print -u2 -- "Replay Coach needs Python 3.11+. Install it or set REPLAY_COACH_PYTHON."
+    print -u2 -- "ReplayCoach 需要 Python 3.11 或更新版本。请安装 Python 或设置 REPLAY_COACH_PYTHON。"
     exit 1
   fi
 fi

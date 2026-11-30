@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 
-PARSER_CONTRACT_VERSION = "replaycoach.parser-evidence.v2"
+PARSER_CONTRACT_VERSION = "replaycoach.parser-evidence.v3"
 GAME_PROVENANCE_SCHEMA = "replaycoach.game-provenance.v1"
 EVIDENCE_METRICS_SCHEMA = "replaycoach.evidence-metrics.v1"
 
@@ -44,7 +44,13 @@ def evidence_metrics(detail: dict[str, Any]) -> dict[str, int | str]:
             named_reduced += 1
         if "choice" in kind or kind == "performed_action":
             player_choices += 1
-        if any(marker in kind for marker in ("attack", "block", "combat", "damage_assignment")):
+        # A noncombat damage event during combat still contributes evidence about that window.
+        phase = str(event.get("phase") or "").casefold()
+        step = str(event.get("step") or "").casefold()
+        damage_during_combat = kind == "damage" and (
+            "combat" in phase or (not phase and ("combat" in step or "damage" in step))
+        )
+        if damage_during_combat or any(marker in kind for marker in ("attack", "block", "combat", "damage_assignment")):
             combat_events += 1
         if "available" in kind or kind in {"performed_action", "player_choice"}:
             available_action_events += 1

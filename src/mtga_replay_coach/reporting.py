@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from mtga_replay_coach.localization import DEFAULT_LOCALE
+
 
 def report_export_payload(detail: dict[str, Any]) -> dict[str, str]:
     game = detail.get("game", {})
@@ -25,61 +27,61 @@ def markdown_validation_report_from_import(import_payload: dict[str, Any]) -> st
     report = import_payload.get("validation_report")
     summary = report.get("summary", {}) if isinstance(report, dict) else {}
     lines = [
-        f"# MTG Arena Parser Validation - {import_payload.get('import_id', 'unknown import')}",
+        f"# MTG Arena 日志解析校验 · {import_payload.get('import_id', '未知导入')}",
         "",
-        "## Import",
-        f"- Source: {import_payload.get('path') or 'unknown'}",
-        f"- Log files: {len(import_payload.get('paths') or []) or 1}",
-        f"- Entries: {import_payload.get('entries', 'unknown')}",
-        f"- JSON entries: {import_payload.get('json_entries', 'unknown')}",
-        f"- Detailed logs: {import_payload.get('detailed_logs', 'unknown')}",
-        f"- Card records: {import_payload.get('card_records') or 'none'}",
+        "## 导入信息",
+        f"- 来源：{import_payload.get('path') or '未知'}",
+        f"- 日志文件：{len(import_payload.get('paths') or []) or 1}",
+        f"- 日志条目：{import_payload.get('entries', '未知')}",
+        f"- JSON 条目：{import_payload.get('json_entries', '未知')}",
+        f"- 详细日志：{DEFAULT_LOCALE.label(import_payload.get('detailed_logs', '未知'))}",
+        f"- 卡牌记录：{import_payload.get('card_records') or '无'}",
         "",
-        "## Summary",
-        f"- Games scanned: {summary.get('games_scanned', 0)}",
-        f"- Ranked BO1 Standard games: {summary.get('ranked_bo1_standard_games', 0)}",
-        f"- Ranked BO1 Standard losses: {summary.get('ranked_bo1_standard_losses', 0)}",
-        f"- Review games: {summary.get('review_games', 0)}",
-        f"- Coverage: {_coverage_counts_text(summary.get('coverage_counts'))}",
-        "- Evidence totals: "
-        f"{summary.get('combat_events', 0)} combat events, "
-        f"{summary.get('combat_snapshot_cards', 0)} combat-labeled cards, "
-        f"{summary.get('damage_assignment_cards', 0)} damage-assignment cards, "
-        f"{summary.get('marked_damage_cards', 0)} marked-damage cards, "
-        f"{summary.get('multi_blocker_attackers', 0)} multi-blocker attackers, "
-        f"{summary.get('non_player_attack_targets', 0)} battle/planeswalker targets",
+        "## 摘要",
+        f"- 扫描到的对局：{summary.get('games_scanned', 0)}",
+        f"- 标准排位 BO1 对局：{summary.get('ranked_bo1_standard_games', 0)}",
+        f"- 标准排位 BO1 败局：{summary.get('ranked_bo1_standard_losses', 0)}",
+        f"- 复盘对局：{summary.get('review_games', 0)}",
+        f"- 证据覆盖：{_coverage_counts_text(summary.get('coverage_counts'))}",
+        "- 证据汇总："
+        f"{summary.get('combat_events', 0)} 个战斗事件，"
+        f"{summary.get('combat_snapshot_cards', 0)} 张带战斗标记的牌，"
+        f"{summary.get('damage_assignment_cards', 0)} 张含伤害分配的牌, "
+        f"{summary.get('marked_damage_cards', 0)} 张带伤害标记的牌，"
+        f"{summary.get('multi_blocker_attackers', 0)} 个被多个生物阻挡的攻击者，"
+        f"{summary.get('non_player_attack_targets', 0)} 个战役或鹏洛客目标",
     ]
     _append_validation_list(
         lines,
-        "Missing Real-Log Cases",
+        "真实日志中的证据缺口",
         report.get("missing_real_log_cases") if isinstance(report, dict) else [],
     )
     warning_counts = report.get("warning_counts") if isinstance(report, dict) else {}
-    lines.extend(["", "## Parser Warnings"])
+    lines.extend(["", "## 解析警告"])
     if isinstance(warning_counts, dict) and warning_counts:
         for warning, count in sorted(warning_counts.items()):
-            lines.append(f"- {count}x {warning}")
+            lines.append(f"- {count}x {DEFAULT_LOCALE.prose(warning)}")
     else:
-        lines.append("- None.")
+        lines.append("- 无。")
 
-    lines.extend(["", "## Game Evidence"])
+    lines.extend(["", "## 对局证据"])
     games = report.get("games") if isinstance(report, dict) else []
     if isinstance(games, list) and games:
         for game in games:
             if not isinstance(game, dict):
                 continue
             lines.append(
-                f"- {game.get('match_id', 'unknown match')}: "
-                f"{game.get('result', 'unknown')} over {game.get('turns', 'unknown')} turns; "
-                f"coverage {game.get('coverage_level', 'unknown')}; "
-                f"{game.get('reduced_timeline_events', 0)} reduced events, "
-                f"{game.get('snapshots', 0)} snapshots, "
-                f"{game.get('damage_assignment_cards', 0)} damage-assignment cards, "
-                f"{game.get('multi_blocker_attackers', 0)} multi-blocker attackers, "
-                f"{game.get('non_player_attack_targets', 0)} battle/planeswalker targets"
+                f"- {game.get('match_id', '未知对局')}: "
+                f"{DEFAULT_LOCALE.label(game.get('result', '未知'))}，{game.get('turns', '未知')} 回合，"
+                f"覆盖程度 {DEFAULT_LOCALE.label(game.get('coverage_level', '未知'))}，"
+                f"{game.get('reduced_timeline_events', 0)} 个归纳事件，"
+                f"{game.get('snapshots', 0)} 个快照，"
+                f"{game.get('damage_assignment_cards', 0)} 张含伤害分配的牌, "
+                f"{game.get('multi_blocker_attackers', 0)} 个被多个生物阻挡的攻击者，"
+                f"{game.get('non_player_attack_targets', 0)} 个战役或鹏洛客目标"
             )
     else:
-        lines.append("- No review games matched the validation filters.")
+        lines.append("- 没有符合筛选条件的复盘对局。")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -87,29 +89,29 @@ def markdown_report_from_detail(detail: dict[str, Any]) -> str:
     game = detail.get("game", {})
     analysis = detail.get("analysis", {})
     lines = [
-        f"# MTG Arena Replay Coach - {game.get('match_id', 'unknown match')}",
+        f"# MTG Arena 对局复盘 · {game.get('match_id', '未知对局')}",
         "",
-        "## Game",
-        f"- Result: {game.get('result', 'unknown')}",
-        f"- Queue: {game.get('queue') or game.get('event_id') or 'unknown'}",
-        f"- Turns: {game.get('max_turn', 'unknown')}",
-        f"- Ranked BO1 Standard: {_yes_no(game.get('ranked_bo1_standard_candidate'))}",
+        "## 对局",
+        f"- 结果：{DEFAULT_LOCALE.label(game.get('result', '未知'))}",
+        f"- 队列：{DEFAULT_LOCALE.label(game.get('queue') or game.get('event_id') or '未知')}",
+        f"- 回合：{game.get('max_turn', '未知')}",
+        f"- 标准排位 BO1：{_yes_no(game.get('ranked_bo1_standard_candidate'))}",
         "",
     ]
-    lines.extend(["## Log-Derived Game Stats", ""])
+    lines.extend(["## 日志中的对局统计", ""])
     _append_log_stats(lines, game.get("log_stats"))
     lines.extend(
         [
             "",
-            "## Summary",
-            str(analysis.get("game_summary") or "No summary available."),
+            "## 摘要",
+            DEFAULT_LOCALE.prose(analysis.get("game_summary") or "暂无摘要。"),
             "",
         ]
     )
 
     deck = detail.get("deck", [])
     if isinstance(deck, list) and deck:
-        lines.extend(["## Player Deck", ""])
+        lines.extend(["## 我方牌表", ""])
         for card in deck:
             if not isinstance(card, dict):
                 continue
@@ -119,43 +121,43 @@ def markdown_report_from_detail(detail: dict[str, Any]) -> str:
 
     snapshots = detail.get("snapshots", [])
     if isinstance(snapshots, list) and snapshots:
-        lines.extend(["## Final Board Snapshot"])
+        lines.extend(["## 最终场面快照"])
         lines.extend(_snapshot_lines(snapshots[-1], game))
         lines.append("")
 
     _append_parser_evidence(lines, detail.get("parser_evidence") or game.get("parser_evidence"))
-    lines.extend(["", "## Pivotal Moments"])
+    lines.extend(["", "## 关键时刻"])
     pivots = analysis.get("pivotal_moments", [])
     if pivots:
         for index, pivot in enumerate(pivots, start=1):
             turn = f"T{pivot.get('turn')}" if pivot.get("turn") else "--"
             lines.extend(
                 [
-                    f"{index}. {turn} [{pivot.get('category', 'pivot')}] {pivot.get('summary', '')}",
-                    f"   - Score: {pivot.get('score', 'unknown')}",
-                    f"   - Confidence: {pivot.get('confidence', 'unknown')}",
+                    f"{index}. {turn} [{DEFAULT_LOCALE.label(pivot.get('category', 'pivot'))}] {DEFAULT_LOCALE.prose(pivot.get('summary', ''))}",
+                    f"   - 评分：{pivot.get('score', '未知')}",
+                    f"   - 置信度：{DEFAULT_LOCALE.label(pivot.get('confidence', '未知'))}",
                 ]
             )
             evidence = pivot.get("evidence") or []
             for item in evidence:
-                lines.append(f"   - Evidence: {item}")
+                lines.append(f"   - 证据：{DEFAULT_LOCALE.prose(item)}")
             snapshot = _snapshot_for_pivot(detail, pivot)
             if snapshot is not None:
                 for item in _snapshot_lines(snapshot, game):
-                    lines.append(f"   - {item}")
+                    lines.append(f"   - {DEFAULT_LOCALE.prose(item)}")
     else:
-        lines.append("- No pivotal moments were identified.")
+        lines.append("- 未找到关键时刻。")
 
     timeline = detail.get("reduced_timeline", [])
-    lines.extend(["", "## Reduced Timeline"])
+    lines.extend(["", "## 归纳时间线"])
     if timeline:
         for event in timeline:
             turn = f"T{event.get('turn')}" if event.get("turn") else "--"
             lines.append(
-                f"- {turn} [{event.get('kind', 'event')}] {event.get('summary', '')}"
+                f"- {turn} [{DEFAULT_LOCALE.label(event.get('kind', 'event'))}] {DEFAULT_LOCALE.prose(event.get('summary', ''))}"
             )
     else:
-        lines.append("- No reduced timeline events were available.")
+        lines.append("- 没有可用的归纳时间线事件。")
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -164,19 +166,19 @@ def _append_list(lines: list[str], title: str, items: Any) -> None:
     lines.extend(["", f"## {title}"])
     if isinstance(items, list) and items:
         for item in items:
-            lines.append(f"- {item}")
+            lines.append(f"- {DEFAULT_LOCALE.prose(item)}")
     else:
-        lines.append("- None.")
+        lines.append("- 无。")
 
 
 def _append_log_stats(lines: list[str], stats: Any) -> None:
     if not isinstance(stats, dict):
-        lines.append("- No log-derived stats were available.")
+        lines.append("- 日志未提供可统计的数据。")
         return
     if stats.get("first_active_label"):
-        lines.append(f"- First active player observed: {stats.get('first_active_label')}")
+        lines.append(f"- 观察到的先手：{DEFAULT_LOCALE.label(stats.get('first_active_label'))}")
     if stats.get("winner_label"):
-        lines.append(f"- Winner from result evidence: {stats.get('winner_label')}")
+        lines.append(f"- 日志记录的胜者：{DEFAULT_LOCALE.label(stats.get('winner_label'))}")
     seats = stats.get("seats")
     if isinstance(seats, list) and seats:
         for seat in seats:
@@ -184,58 +186,58 @@ def _append_log_stats(lines: list[str], stats: Any) -> None:
                 continue
             lines.append(
                 "- "
-                f"{seat.get('label') or 'Seat'}: "
-                f"{seat.get('cards_drawn', 0)} draw(s), "
-                f"{seat.get('spells_cast', 0)} spell(s), "
-                f"{seat.get('lands_played', 0)} land(s), "
-                f"{seat.get('mulligan_choices', 0)} mulligan choice(s), "
-                f"life {seat.get('first_life_total', '?')} -> {seat.get('last_life_total', '?')} "
-                f"(lost {seat.get('life_lost', 0)}, gained {seat.get('life_gained', 0)})"
+                f"{DEFAULT_LOCALE.label(seat.get('label')) or '座位'}: "
+                f"{seat.get('cards_drawn', 0)} 次抓牌，"
+                f"{seat.get('spells_cast', 0)} 次施法，"
+                f"{seat.get('lands_played', 0)} 次下地，"
+                f"{seat.get('mulligan_choices', 0)} 次起手牌决定，"
+                f"生命值 {seat.get('first_life_total', '?')} -> {seat.get('last_life_total', '?')} "
+                f"（失去 {seat.get('life_lost', 0)}，获得 {seat.get('life_gained', 0)}）"
             )
     limitations = stats.get("limitations")
     if isinstance(limitations, list) and limitations:
         for limitation in limitations:
-            lines.append(f"- Limitation: {limitation}")
+            lines.append(f"- 局限：{DEFAULT_LOCALE.prose(limitation)}")
 
 
 def _append_validation_list(lines: list[str], title: str, items: Any) -> None:
     lines.extend(["", f"## {title}"])
     if isinstance(items, list) and items:
         for item in items:
-            lines.append(f"- {item}")
+            lines.append(f"- {DEFAULT_LOCALE.prose(item)}")
     else:
-        lines.append("- None.")
+        lines.append("- 无。")
 
 
 def _coverage_counts_text(value: Any) -> str:
     if not isinstance(value, dict) or not value:
-        return "none"
+        return "无"
     return ", ".join(
-        f"{level}={count}"
+        f"{DEFAULT_LOCALE.label(level)}={count}"
         for level, count in sorted(value.items(), key=lambda item: str(item[0]))
     )
 
 
 def _append_parser_evidence(lines: list[str], evidence: Any) -> None:
-    lines.extend(["", "## Parser Evidence"])
+    lines.extend(["", "## 解析证据"])
     if not isinstance(evidence, dict):
-        lines.append("- No parser evidence summary was available.")
+        lines.append("- 没有解析证据摘要。")
         return
-    lines.append(f"- Coverage: {evidence.get('coverage_level', 'unknown')}")
+    lines.append(f"- 证据覆盖：{DEFAULT_LOCALE.label(evidence.get('coverage_level', '未知'))}")
     lines.append(
-        "- Counts: "
-        f"{evidence.get('reduced_timeline_events', 0)} reduced events, "
-        f"{evidence.get('snapshots', 0)} snapshots, "
-        f"{evidence.get('combat_events', 0)} combat events, "
-        f"{evidence.get('combat_snapshot_cards', 0)} combat-labeled cards, "
-        f"{evidence.get('damage_assignment_cards', 0)} damage-assignment cards"
+        "- 统计："
+        f"{evidence.get('reduced_timeline_events', 0)} 个归纳事件，"
+        f"{evidence.get('snapshots', 0)} 个快照，"
+        f"{evidence.get('combat_events', 0)} 个战斗事件，"
+        f"{evidence.get('combat_snapshot_cards', 0)} 张带战斗标记的牌，"
+        f"{evidence.get('damage_assignment_cards', 0)} 张含伤害分配的牌"
     )
     warnings = evidence.get("warnings")
     if isinstance(warnings, list) and warnings:
         for warning in warnings:
-            lines.append(f"- Warning: {warning}")
+            lines.append(f"- 警告：{DEFAULT_LOCALE.prose(warning)}")
     else:
-        lines.append("- Warnings: none")
+        lines.append("- 警告：无")
 
 
 def _snapshot_for_pivot(detail: dict[str, Any], pivot: dict[str, Any]) -> dict[str, Any] | None:
@@ -310,16 +312,16 @@ def _snapshot_lines(snapshot: dict[str, Any], game: dict[str, Any]) -> list[str]
         lines.append(f"Life: {life}")
     hands = _seat_number_map(snapshot.get("hand_counts"), game)
     if hands:
-        lines.append(f"Hand counts: {hands}")
+        lines.append(f"手牌数：{hands}")
     battlefield = _grouped_cards_line(snapshot.get("battlefield"), game)
     if battlefield:
-        lines.append(f"Battlefield: {battlefield}")
+        lines.append(f"战场：{battlefield}")
     stack = _flat_cards_line(snapshot.get("stack"))
     if stack:
-        lines.append(f"Stack: {stack}")
+        lines.append(f"堆叠：{stack}")
     exile = _flat_cards_line(snapshot.get("exile"), limit=4)
     if exile:
-        lines.append(f"Exile: {exile}")
+        lines.append(f"放逐区：{exile}")
     return lines
 
 
@@ -358,7 +360,7 @@ def _card_labels(value: Any, limit: int = 6) -> str:
     if not labels:
         return ""
     if len(labels) > limit:
-        return ", ".join(labels[:limit]) + f", and {len(labels) - limit} more"
+        return ", ".join(labels[:limit]) + f"，另有 {len(labels) - limit} 张"
     return ", ".join(labels)
 
 
@@ -366,17 +368,17 @@ def _seat_label(seat: Any, game: dict[str, Any]) -> str:
     try:
         seat_id = int(seat)
     except (TypeError, ValueError):
-        return f"seat {seat}"
+        return f"座位 {seat}"
     if seat_id == game.get("player_seat_id"):
-        return "Player"
+        return "我方"
     if seat_id == game.get("opponent_seat_id"):
-        return "Opponent"
-    return f"seat {seat_id}"
+        return "对手"
+    return f"座位 {seat_id}"
 
 
 def _event_line(event: dict[str, Any]) -> str:
     turn = f"T{event.get('turn')}" if event.get("turn") else "--"
-    return f"{turn} [{event.get('kind')}] {event.get('summary')}"
+    return f"{turn} [{DEFAULT_LOCALE.label(event.get('kind'))}] {DEFAULT_LOCALE.prose(event.get('summary') or '')}"
 
 
 def _filename_safe(value: str) -> str:
@@ -385,4 +387,4 @@ def _filename_safe(value: str) -> str:
 
 
 def _yes_no(value: Any) -> str:
-    return "yes" if bool(value) else "no"
+    return "是" if bool(value) else "否"

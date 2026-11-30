@@ -1,0 +1,35 @@
+{
+  "name": "replaycoach-desktop",
+  "productName": "ReplayCoach",
+  "version": "0.1.0",
+  "description": "MTG Arena local replay coach",
+  "private": true,
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "desktop:dev": "electron .",
+    "desktop:backend": "python3.11 -m PyInstaller --noconfirm --onedir --collect-data UnityPy --collect-all archspec --collect-binaries fmod_toolkit --name replaycoach-server --paths src --add-data \"$PWD/src/mtga_replay_coach/data:mtga_replay_coach/data\" --add-data \"$PWD/docs/coach:mtga_replay_coach/data/coach\" --distpath build/desktop-backend --workpath build/pyinstaller --specpath build desktop/server.py",
+    "desktop:build": "npm run desktop:backend && electron-builder --mac dir"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.replaycoach.desktop",
+    "files": ["desktop/main.cjs", "package.json"],
+    "extraResources": [{
+      "from": "build/desktop-backend/replaycoach-server",
+      "to": "backend"
+    }],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false
+    },
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "ReplayCoach-Icon-512.png",
+      "identity": "-",
+      "hardenedRuntime": false
+    }
+  }
+}

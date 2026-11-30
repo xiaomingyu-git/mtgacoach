@@ -101,14 +101,14 @@ class UntappedCompanionDiscovery:
 def replay_short_id_from_url(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"}:
-        raise UntappedReplayError("Untapped replay URL must start with http:// or https://.")
+        raise UntappedReplayError("Untapped 回放链接必须以 http:// 或 https:// 开头。")
     host = (parsed.hostname or "").lower()
     if host not in {"mtga.untapped.gg", "api.mtga.untapped.gg"}:
-        raise UntappedReplayError("Replay URL must be from mtga.untapped.gg.")
+        raise UntappedReplayError("回放链接必须来自 mtga.untapped.gg。")
     parts = [part for part in parsed.path.split("/") if part]
     short_id = _short_id_from_path_parts(parts)
     if not short_id or not SHORT_ID_RE.match(short_id):
-        raise UntappedReplayError("Could not find a valid Untapped replay ID in the URL.")
+        raise UntappedReplayError("链接中找不到有效的 Untapped 回放 ID。")
     return short_id
 
 
@@ -126,25 +126,25 @@ def fetch_untapped_replay_payload(url: str, timeout: int = 30) -> UntappedReplay
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
-        raise UntappedReplayError(f"Untapped replay fetch failed with HTTP {exc.code}.") from exc
+        raise UntappedReplayError(f"获取 Untapped 回放失败（HTTP {exc.code}）。") from exc
     except urllib.error.URLError as exc:
-        raise UntappedReplayError(f"Untapped replay fetch failed: {exc.reason}") from exc
+        raise UntappedReplayError(f"获取 Untapped 回放失败：{exc.reason}") from exc
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UntappedReplayError("Untapped replay response was not valid JSON.") from exc
+        raise UntappedReplayError("Untapped 回放返回了无效的 JSON。") from exc
     diagnostics = validate_untapped_replay_payload(payload)
     if diagnostics["errors"]:
         if not isinstance(payload, dict):
-            raise UntappedReplayError("Untapped replay response was not a JSON object.")
+            raise UntappedReplayError("Untapped 回放返回的内容应为 JSON 对象。")
         if "log" in diagnostics["missing_required_fields"]:
-            raise UntappedReplayError("Untapped replay response did not include a usable log payload.")
+            raise UntappedReplayError("Untapped 回放未返回可用的日志。")
         raise UntappedReplayError(
             "Untapped replay response schema was not recognized: "
             + "; ".join(str(error) for error in diagnostics["errors"])
         )
     if not isinstance(payload, dict):
-        raise UntappedReplayError("Untapped replay response was not a JSON object.")
+        raise UntappedReplayError("Untapped 回放返回的内容应为 JSON 对象。")
     return UntappedReplayPayload(
         source_url=url.strip(),
         short_id=short_id,
@@ -179,7 +179,7 @@ def discover_untapped_companion_replays(
         try:
             exists = path.exists()
         except OSError as exc:
-            warnings.append(f"Could not access Untapped Companion log {path}: {exc}")
+            warnings.append(f"无法访问 Untapped Companion 日志 {path}: {exc}")
             continue
         if not exists:
             missing_paths.append(str(path))
@@ -187,7 +187,7 @@ def discover_untapped_companion_replays(
         try:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as exc:
-            warnings.append(f"Could not read Untapped Companion log {path}: {exc}")
+            warnings.append(f"无法读取 Untapped Companion 日志 {path}: {exc}")
             continue
         scanned_paths.append(str(path))
         for line in lines:
@@ -339,7 +339,7 @@ def validate_untapped_replay_payload(payload: Any) -> dict[str, Any]:
     log_text = payload.get("log")
     if not isinstance(log_text, str) or not log_text.strip():
         diagnostics["missing_required_fields"].append("log")
-        diagnostics["errors"].append("Missing required non-empty string field: log.")
+        diagnostics["errors"].append("缺少必须为非空字符串的 log 字段。")
 
     for field_name in diagnostics["optional_fields"]:
         if field_name in payload:
