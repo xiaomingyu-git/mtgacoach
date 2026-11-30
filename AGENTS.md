@@ -38,6 +38,7 @@ py -3.11 -m mtga_replay_coach app --open-browser
 ## 数据与维护
 
 - [paths.py](src/mtga_replay_coach/paths.py) 集中定义默认路径。`.cache/cards-arena.json` 是可重建卡库，`.data/replay-coach.sqlite3` 是数据库，`.data/raw-logs/`、`.data/exports/`、`.data/backups/` 分别存放原始归档、导出和应用备份。日志与数据库可能包含玩家身份或本机路径，回归样本优先使用合成或脱敏数据。
+- [card_catalog.py](src/mtga_replay_coach/card_catalog.py) 在 macOS 的 Steam 默认安装路径和 Windows 的既有安装路径发现 Arena SQLite 卡库。导入时按源路径、文件大小和修改时间判断是否刷新，刷新失败时继续使用上一次可用缓存。本地卡库和可用缓存都缺失时，自动构建才会下载 MTGJSON Standard。自定义安装目录可用 `python3.11 -m mtga_replay_coach build-card-db /path/to/Raw_CardDatabase_xxx.mtga` 手动构建。
 - 在临时目录下使用 `create_app(store=ReviewStore(temp_db))` 做 API 验证。`compact-store` 和 `compress-store` 默认是预演，`--apply` 会改动数据库或归档文件，并默认在项目上一级的 `.dev-backups/` 下备份数据库。
 - 原始归档用于重解析。修改解析器或存储时，用旧日志或已有 SQLite 副本验证兼容性。保留观察到的局内证据与环境数据的区别，证据缺失时保留缺失标记。
 
@@ -47,9 +48,10 @@ py -3.11 -m mtga_replay_coach app --open-browser
 python3.11 -m mtga_replay_coach doctor
 python3.11 -m mtga_replay_coach parse /path/to/Player.log --redact-names
 python3.11 -m mtga_replay_coach validate /path/to/Player.log --include-wins
+python3.11 -m unittest discover -s tests
 ```
 
-- 当前目录没有测试套件或日志样本。解析改动可先用一个脱敏或合成对局检查结果、时间线、快照和证据警告。修改导入或存储时，再用临时库验证重复导入和重启后读取。
+- 卡库更新的回归测试位于 `tests/`。解析改动可先用一个脱敏或合成对局检查结果、时间线、快照和证据警告。修改导入或存储时，再用临时库验证重复导入和重启后读取。
 - 导出改动可调用 `validate_coach_packet_release(...)`，检查实际 ZIP 的 `START-HERE.json`、`arena-log-replay.json` 和 `packet-manifest.json`。改 Web 页面时同时冒烟测试 `/` 和 `/classic`。
 
 ## 已知接手事项

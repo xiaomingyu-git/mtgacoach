@@ -22,7 +22,13 @@ from wsgiref.simple_server import WSGIServer, make_server
 from wsgiref.types import StartResponse, WSGIApplication, WSGIEnvironment
 
 from mtga_replay_coach.archiver import archive_existing_logs, read_archived_log_text
-from mtga_replay_coach.card_catalog import CardCatalog, CardCatalogError, default_card_source
+from mtga_replay_coach.card_catalog import (
+    CardCatalog,
+    CardCatalogError,
+    build_card_catalog,
+    default_card_source,
+    local_card_source_signature,
+)
 from mtga_replay_coach.coach_packet import (
     coach_packet_bundle_payload,
     coach_packet_export_payload,
@@ -441,6 +447,15 @@ class ReplayCoachApp:
         stage_started = time.perf_counter()
         card_db_source = _optional_str(payload.get("card_db"))
         use_default_card_db = bool(payload.get("use_default_card_db", True))
+        refresh_error = None
+        if card_db_source is None and use_default_card_db:
+            card_db = _default_card_db_payload()
+            if card_db["status"] != "exists":
+                try:
+                    _build_default_card_db(card_db["source"])
+                except AppError as exc:
+                    refresh_error = exc.message
+                    use_default_card_db = card_db["status"] == "stale"
         card_catalog = _load_card_catalog(card_db_source, use_default=use_default_card_db)
         catalog_fingerprint = _catalog_source_fingerprint(
             card_db_source,
@@ -450,7 +465,9 @@ class ReplayCoachApp:
             _pipeline_stage(
                 "card_catalog",
                 stage_started,
+                status="failed_optional" if refresh_error else "completed",
                 card_records=len(card_catalog) if card_catalog else 0,
+                refresh_error=refresh_error,
             )
         )
         stage_started = time.perf_counter()
@@ -1491,7 +1508,7 @@ class ReplayCoachApp:
                 latest_log_ns = modified
 
         card_db = setup.get("default_card_db") or {}
-        card_ready = bool(card_db.get("exists")) and card_db.get("status") != "stale"
+        card_ready = card_db.get("status") == "exists"
         card_status = "ready" if card_ready else ("warn" if card_db.get("status") == "stale" else "missing")
 
         meta_ready = bool(meta_snapshot) and not meta_status.get("expired") and not meta_status.get("stale")
@@ -1633,7 +1650,19 @@ class ReplayCoachApp:
         }
 
     def _build_default_card_db(self) -> dict[str, Any]:
-        payload = _build_default_card_db()
+        card_db = _default_card_db_payload()
+        catalog = None
+        if card_db["status"] == "exists" and card_db["source_modified_time_ns"] is None:
+            catalog = _load_card_catalog(None, use_default=True)
+        if catalog:
+            payload = {
+                "path": str(DEFAULT_CARD_DB_PATH),
+                "source": catalog.source or str(DEFAULT_CARD_DB_PATH),
+                "record_count": len(catalog),
+                "updated": False,
+            }
+        else:
+            payload = _build_default_card_db(card_db["source"])
         payload["setup"] = self._setup_payload()
         return payload
 
@@ -1661,14 +1690,17 @@ class ReplayCoachApp:
         )
 
         card_db = setup.get("default_card_db") or {}
+        card_db_status = card_db.get("status")
         items.append(
             _readiness_item(
                 "card_db",
                 "Card database",
-                "ready" if card_db.get("exists") else "missing",
+                {"exists": "ready", "stale": "warn", "invalid": "warn"}.get(card_db_status, "missing"),
                 (
-                    f"Compact card database found at {card_db.get('path')}."
-                    if card_db.get("exists")
+                    f"The next import will refresh the card database from {card_db.get('source')}."
+                    if card_db_status == "stale"
+                    else f"Compact card database found at {card_db.get('path')}."
+                    if card_db_status == "exists"
                     else "Build the compact card database for readable card names."
                 ),
             )
@@ -3442,7 +3474,7 @@ def _load_card_catalog(source: str | None, use_default: bool) -> CardCatalog | N
                 return cached
     try:
         catalog = CardCatalog.from_source(card_source)
-    except (OSError, json.JSONDecodeError, CardCatalogError) as exc:
+    except (OSError, ValueError, EOFError, CardCatalogError) as exc:
         raise AppError(f"Could not load card database: {exc}") from exc
     if fingerprint is not None:
         with _CARD_CATALOG_CACHE_LOCK:
@@ -3541,51 +3573,50 @@ def _setup_payload() -> dict[str, Any]:
 
 
 def _default_card_db_payload() -> dict[str, Any]:
+    source = default_card_source()
     try:
-        card_db_exists = DEFAULT_CARD_DB_PATH.exists()
+        signature = local_card_source_signature(source)
     except OSError:
-        card_db_exists = False
+        signature = None
+    try:
+        card_db_modified = DEFAULT_CARD_DB_PATH.stat().st_mtime_ns
+    except FileNotFoundError:
+        card_db_modified = None
+        card_db_status = "missing"
+    except OSError:
+        card_db_modified = None
         card_db_status = "inaccessible"
     else:
-        card_db_status = "exists" if card_db_exists else "missing"
-    card_db_modified = _path_modified_time_ns(DEFAULT_CARD_DB_PATH) if card_db_exists else None
-    source = None
-    source_modified = None
-    try:
-        source = default_card_source()
-    except (OSError, CardCatalogError):
-        source = None
-    if source and not source.lower().startswith(("http://", "https://")):
-        source_modified = _path_modified_time_ns(Path(source))
-        if (
-            card_db_exists
-            and card_db_modified is not None
-            and source_modified is not None
-            and source_modified > card_db_modified
-        ):
+        try:
+            catalog = _load_card_catalog(None, use_default=True)
+        except AppError:
+            catalog = None
+        if not catalog:
+            card_db_status = "invalid"
+        elif signature is not None and signature != catalog.source_signature:
             card_db_status = "stale"
+        else:
+            card_db_status = "exists"
     return {
         "path": str(DEFAULT_CARD_DB_PATH),
-        "exists": card_db_exists,
+        "exists": card_db_modified is not None,
         "status": card_db_status,
         "source": source,
         "modified_time_ns": card_db_modified,
-        "source_modified_time_ns": source_modified,
+        "source_modified_time_ns": signature["mtime_ns"] if signature else None,
     }
 
 
-def _build_default_card_db() -> dict[str, Any]:
-    source = default_card_source()
+def _build_default_card_db(source: str) -> dict[str, Any]:
     try:
-        catalog = CardCatalog.from_source(source)
-        catalog.write_compact(DEFAULT_CARD_DB_PATH, source=source)
-    except (OSError, json.JSONDecodeError, CardCatalogError) as exc:
+        catalog = build_card_catalog(source, DEFAULT_CARD_DB_PATH)
+    except (OSError, ValueError, EOFError, CardCatalogError) as exc:
         raise AppError(f"Could not build card database: {exc}") from exc
     return {
         "path": str(DEFAULT_CARD_DB_PATH),
         "source": str(source),
         "record_count": len(catalog),
-        "setup": _setup_payload(),
+        "updated": True,
     }
 
 
@@ -4739,21 +4770,8 @@ async function loadSavedReviews() {
   }
 }
 
-async function ensureCardDb() {
-  if (isCardDbReady(state.setup?.default_card_db)) return;
-  try {
-    const payload = await api("/api/card-db", {method: "POST", body: JSON.stringify({})});
-    if (payload.setup) {
-      state.setup = payload.setup;
-      renderSetupStatus(payload.setup);
-    }
-  } catch (error) {
-    // Non-fatal: cards may show as numeric IDs until the database is built.
-  }
-}
-
 function isCardDbReady(cardDb) {
-  return Boolean(cardDb?.exists) && cardDb.status !== "stale";
+  return cardDb?.status === "exists";
 }
 
 function truncateText(text, limit) {
@@ -5568,8 +5586,9 @@ els.buildCardDbButton.addEventListener("click", async () => {
     const payload = await api("/api/card-db", {method: "POST", body: JSON.stringify({})});
     state.setup = payload.setup;
     renderSetupStatus(payload.setup);
-    els.importMeta.textContent =
-      `Built card DB with ${payload.record_count} records from ${payload.source}`;
+    els.importMeta.textContent = payload.updated
+      ? `Built card DB with ${payload.record_count} records from ${payload.source}`
+      : `Kept the cached card DB with ${payload.record_count} records.`;
   } catch (error) {
     els.importMeta.textContent = error.message;
   } finally {
@@ -5606,9 +5625,7 @@ async function importLogs({defaultLogs = false, reason = "manual", confirmSeason
   setImportProgress(5, "Preparing import", "Checking local paths and app settings.");
   try {
     await waitForPaint();
-    setImportProgress(18, "Checking card names", "Preparing the local card database if needed.");
-    await ensureCardDb();
-    setImportProgress(35, "Importing Arena logs", "Reading logs, parsing games, and saving replay evidence.");
+    setImportProgress(35, "Importing Arena logs", "Checking the card database, parsing games, and saving replay evidence.");
     startImportProgressDrift(35, 82, "Importing Arena logs", "Reading logs, parsing games, and saving replay evidence.");
     const payload = await api("/api/imports", {
       method: "POST",
@@ -5650,6 +5667,8 @@ async function importLogs({defaultLogs = false, reason = "manual", confirmSeason
     if (payload.persisted) {
       setImportProgress(92, "Refreshing saved logs", "Loading saved review history.");
       await loadSavedReviews();
+    } else {
+      await refreshSidebarStatus();
     }
     let emptyMessage = "No filtered games found.";
     if (payload.detailed_logs === "disabled" && payload.validation_report?.summary?.games_scanned === 0) {
@@ -5927,8 +5946,12 @@ function renderImportSummary(payload, options = {}) {
     : (removal.error ? `, Removal update failed: ${removal.error}` : "");
   const duplicateText = duplicateCount ? `, skipped ${numberLabel(duplicateCount)} already-saved game(s)` : "";
   const gameLabel = options.saved ? "game(s)" : "new game(s)";
+  const cardStage = payload.pipeline?.stages?.find((stage) => stage.name === "card_catalog");
+  const cardWarning = cardStage?.refresh_error
+    ? `. Card database update failed. ${cardStage.card_records ? "Using the previous card database." : "Some cards may show as numeric IDs."}`
+    : "";
   els.importMeta.textContent =
-    `${prefix}${gameCount} ${gameLabel}, ${lossCount} loss(es), ${deckCount} deck(s), ${snapshotCount} board snapshot(s), ${payload.entries} entries, ${logCount} log file(s), archived ${archiveCount}${duplicateText}${companionText}${removalText}, detailed logs: ${payload.detailed_logs}${latest ? `, latest ${latest}` : ""}`;
+    `${prefix}${gameCount} ${gameLabel}, ${lossCount} loss(es), ${deckCount} deck(s), ${snapshotCount} board snapshot(s), ${payload.entries} entries, ${logCount} log file(s), archived ${archiveCount}${duplicateText}${companionText}${removalText}, detailed logs: ${payload.detailed_logs}${latest ? `, latest ${latest}` : ""}${cardWarning}`;
   renderValidationSummary(payload.validation_report);
 }
 

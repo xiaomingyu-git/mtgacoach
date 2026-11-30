@@ -6,11 +6,14 @@ import json
 import lzma
 import re
 import sqlite3
+import sys
 import urllib.request
 import zipfile
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
@@ -46,6 +49,8 @@ class CardRecord:
 class CardCatalog:
     def __init__(self, records: Iterable[CardRecord] = ()) -> None:
         self._by_arena_id: dict[int, CardRecord] = {}
+        self.source: str | None = None
+        self.source_signature: dict[str, Any] | None = None
         for record in records:
             self._by_arena_id.setdefault(record.arena_id, record)
 
@@ -60,24 +65,33 @@ class CardCatalog:
     def records(self) -> list[CardRecord]:
         return [self._by_arena_id[key] for key in sorted(self._by_arena_id)]
 
-    def to_compact_payload(self, source: str | None = None) -> dict[str, Any]:
+    def to_compact_payload(
+        self, source: str | None = None, *, source_signature: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {"schema": COMPACT_SCHEMA, "source": source, "record_count": len(self)}
+        if source_signature is not None:
+            meta["source_signature"] = source_signature
         return {
-            "meta": {
-                "schema": COMPACT_SCHEMA,
-                "source": source,
-                "record_count": len(self),
-            },
+            "meta": meta,
             "cards": [_compact_card_record(record) for record in self.records()],
         }
 
-    def write_compact(self, path: str | Path, source: str | None = None) -> None:
-        payload = self.to_compact_payload(source=source)
+    def write_compact(
+        self, path: str | Path, source: str | None = None, *, source_signature: dict[str, Any] | None = None
+    ) -> None:
+        payload = self.to_compact_payload(source, source_signature=source_signature)
         output_path = Path(path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True),
-            encoding="utf-8",
+        output = NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_path.parent, delete=False
         )
+        candidate = Path(output.name)
+        try:
+            with output:
+                output.write(json.dumps(payload, indent=2, sort_keys=True))
+            candidate.replace(output_path)
+        finally:
+            candidate.unlink(missing_ok=True)
 
     @classmethod
     def from_records(cls, records: Iterable[CardRecord]) -> CardCatalog:
@@ -110,7 +124,14 @@ class CardCatalog:
             record = _record_from_compact_item(item)
             if record is not None:
                 records.append(record)
-        return cls(records)
+        catalog = cls(records)
+        meta = payload.get("meta")
+        if isinstance(meta, dict):
+            catalog.source = _optional_str(meta.get("source"))
+            signature = meta.get("source_signature")
+            if isinstance(signature, dict):
+                catalog.source_signature = signature
+        return catalog
 
     @classmethod
     def from_mtgjson_payload(cls, payload: dict[str, Any]) -> CardCatalog:
@@ -126,46 +147,52 @@ class CardCatalog:
     @classmethod
     def from_arena_sqlite(cls, path: str | Path) -> CardCatalog:
         records: list[CardRecord] = []
-        connection = sqlite3.connect(Path(path))
-        connection.row_factory = sqlite3.Row
         try:
-            for row in connection.execute(
-                """
-                SELECT
-                    GrpId,
-                    TitleId,
-                    TypeTextId,
-                    SubtypeTextId,
-                    AbilityIds,
-                    OldSchoolManaText,
-                    ExpansionCode,
-                    CollectorNumber,
-                    Colors
-                FROM Cards
-                """
-            ):
-                record = _record_from_arena_card_row(connection, row)
-                if record is not None:
-                    records.append(record)
-        finally:
-            connection.close()
+            uri = Path(path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                connection.row_factory = sqlite3.Row
+                rows = connection.execute(
+                    """
+                    SELECT
+                        GrpId,
+                        TitleId,
+                        TypeTextId,
+                        SubtypeTextId,
+                        AbilityIds,
+                        OldSchoolManaText,
+                        ExpansionCode,
+                        CollectorNumber,
+                        Colors
+                    FROM Cards
+                    """
+                )
+                for row in rows:
+                    record = _record_from_arena_card_row(connection, row)
+                    if record is not None:
+                        records.append(record)
+        except sqlite3.Error as exc:
+            raise CardCatalogError(f"Could not read Arena SQLite card database: {exc}") from exc
         if not records:
             raise CardCatalogError("No Arena cards were found in the SQLite database.")
         return cls(records)
 
 
 def default_arena_card_database_paths() -> list[Path]:
-    candidates = [
-        Path("C:/Program Files (x86)/Steam/steamapps/common/MTGA/MTGA_Data/Downloads/Raw"),
-        Path("C:/Program Files/Steam/steamapps/common/MTGA/MTGA_Data/Downloads/Raw"),
-        Path("C:/Program Files/Epic Games/MTGA/MTGA_Data/Downloads/Raw"),
-        Path("C:/Program Files (x86)/Epic Games/MTGA/MTGA_Data/Downloads/Raw"),
-        Path("C:/Program Files/Wizards of the Coast/MTGA/MTGA_Data/Downloads/Raw"),
-        Path("C:/Program Files (x86)/Wizards of the Coast/MTGA/MTGA_Data/Downloads/Raw"),
-    ]
+    if sys.platform == "darwin":
+        install_roots = [Path.home() / "Library/Application Support/Steam/steamapps/common/MTGA"]
+    else:
+        install_roots = [
+            Path("C:/Program Files (x86)/Steam/steamapps/common/MTGA"),
+            Path("C:/Program Files/Steam/steamapps/common/MTGA"),
+            Path("C:/Program Files/Epic Games/MTGA"),
+            Path("C:/Program Files (x86)/Epic Games/MTGA"),
+            Path("C:/Program Files/Wizards of the Coast/MTGA"),
+            Path("C:/Program Files (x86)/Wizards of the Coast/MTGA"),
+        ]
     paths: list[Path] = []
-    for directory in candidates:
+    for root in install_roots:
         try:
+            directory = root / "MTGA_Data/Downloads/Raw"
             paths.extend(directory.glob("Raw_CardDatabase_*.mtga"))
         except OSError:
             continue
@@ -177,6 +204,25 @@ def default_card_source() -> str:
     if arena_paths:
         return str(arena_paths[0])
     return DEFAULT_STANDARD_MTGJSON_URL
+
+
+def local_card_source_signature(source: str) -> dict[str, str | int] | None:
+    if _is_url(source):
+        return None
+    path = Path(source).resolve()
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def build_card_catalog(source: str, output_path: str | Path) -> CardCatalog:
+    signature = local_card_source_signature(source)
+    catalog = CardCatalog.from_source(source)
+    if not catalog:
+        raise CardCatalogError("The card database has no usable card records.")
+    if signature != local_card_source_signature(source):
+        raise CardCatalogError("The card database changed while it was being read. Retry the update.")
+    catalog.write_compact(output_path, source, source_signature=signature)
+    return catalog
 
 
 def _is_compact_payload(payload: dict[str, Any]) -> bool:

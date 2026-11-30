@@ -13,6 +13,7 @@ from mtga_replay_coach.card_catalog import (
     DEFAULT_STANDARD_MTGJSON_URL,
     CardCatalog,
     CardCatalogError,
+    build_card_catalog,
     default_card_source,
 )
 from mtga_replay_coach.evidence import parser_evidence_payload
@@ -461,14 +462,13 @@ def _parse(args: argparse.Namespace) -> int:
 
 def _build_card_db(args: argparse.Namespace) -> int:
     source = args.source or default_card_source()
+    output_path = Path(args.output)
     try:
-        catalog = CardCatalog.from_source(source)
-    except (OSError, json.JSONDecodeError, CardCatalogError) as exc:
+        catalog = build_card_catalog(source, output_path)
+    except (OSError, ValueError, EOFError, CardCatalogError) as exc:
         print(f"Could not build card database: {exc}")
         return 1
 
-    output_path = Path(args.output)
-    catalog.write_compact(output_path, source=source)
     print(f"Wrote {len(catalog)} card records to {output_path}")
     print(f"Source: {source}")
     return 0
