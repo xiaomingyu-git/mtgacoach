@@ -1,0 +1,18 @@
+[project]
+name = "mtga-replay-coach"
+version = "0.1.0"
+description = "Local MTG Arena ranked BO1 Standard replay coach."
+requires-python = ">=3.11"
+
+[project.scripts]
+mtga-replay-coach = "mtga_replay_coach.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

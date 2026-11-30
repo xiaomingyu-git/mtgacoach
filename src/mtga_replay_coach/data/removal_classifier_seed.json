@@ -1,0 +1,180 @@
+{
+  "schema": "replay-coach-removal-classifier-seed-v1",
+  "cards": {
+    "Archenemy's Charm": {
+      "category": "modal_spot_removal",
+      "group": "spot_removal",
+      "tags": ["modal", "destroy"],
+      "confidence": "curated",
+      "playaround": "Expect this from black decks as flexible instant-speed interaction; avoid committing one irreplaceable threat without protection when they hold up mana."
+    },
+    "Avatar's Wrath": {
+      "category": "sweeper_airbend",
+      "group": "board_wipe",
+      "tags": ["airbend", "sweeper", "temporary"],
+      "confidence": "curated",
+      "playaround": "Treat this as a four-mana board reset for creature-heavy boards; keeping one high-value threat matters because it can spare up to one target creature."
+    },
+    "Banishing Light": {
+      "category": "temporary_exile",
+      "group": "spot_removal",
+      "tags": ["exile", "enchantment", "temporary"],
+      "confidence": "curated",
+      "playaround": "The exiled permanent can return if Banishing Light leaves the battlefield."
+    },
+    "Bitter Triumph": {
+      "category": "destroy",
+      "group": "spot_removal",
+      "tags": ["destroy", "instant"],
+      "confidence": "curated",
+      "playaround": "Account for instant-speed black removal when attacking or investing auras/equipment into a single creature."
+    },
+    "Burst Lightning": {
+      "category": "damage",
+      "group": "spot_removal",
+      "tags": ["damage", "instant"],
+      "confidence": "curated",
+      "playaround": "Small creatures are vulnerable early; kicker can make it relevant later."
+    },
+    "Cease // Desist": {
+      "category": "modal_sweeper",
+      "group": "board_wipe",
+      "tags": ["modal", "sweeper", "exile"],
+      "confidence": "curated",
+      "playaround": "Respect the sweeper half when the opponent can afford to reset the board."
+    },
+    "Day of Judgment": {
+      "category": "sweeper_destroy",
+      "group": "board_wipe",
+      "tags": ["destroy", "sweeper"],
+      "confidence": "curated",
+      "playaround": "Avoid overextending into four mana when white control decks can reset all creatures."
+    },
+    "Erode": {
+      "category": "artifact_enchantment",
+      "group": "spot_removal",
+      "tags": ["artifact", "enchantment", "exile"],
+      "confidence": "curated",
+      "playaround": "Artifact and enchantment threats need backup against decks likely to run narrow answers."
+    },
+    "Fanatical Firebrand": {
+      "category": "activated_damage",
+      "group": "spot_removal",
+      "tags": ["damage", "activated"],
+      "confidence": "curated",
+      "playaround": "One-toughness creatures can be picked off even when the Firebrand is already on board."
+    },
+    "Final Showdown": {
+      "category": "modal_sweeper",
+      "group": "board_wipe",
+      "tags": ["modal", "sweeper", "destroy"],
+      "confidence": "curated",
+      "playaround": "The opponent can choose a mode that turns a combat step or board commitment into a blowout."
+    },
+    "Fire Magic": {
+      "category": "sweeper_damage",
+      "group": "board_wipe",
+      "tags": ["damage", "sweeper"],
+      "confidence": "curated",
+      "playaround": "Keep toughness and damage shields in mind before committing multiple small creatures."
+    },
+    "Get Lost": {
+      "category": "destroy",
+      "group": "spot_removal",
+      "tags": ["destroy", "instant"],
+      "confidence": "curated",
+      "playaround": "The map tokens matter, but the important point is that white decks can answer creatures, enchantments, and planeswalkers at instant speed."
+    },
+    "Get Out": {
+      "category": "bounce",
+      "group": "bounce_tempo",
+      "tags": ["bounce", "tempo"],
+      "confidence": "curated",
+      "playaround": "Expect tempo loss if you invest too much mana into one threat without immediate value."
+    },
+    "Harvester of Misery": {
+      "category": "sweeper_shrink",
+      "group": "board_wipe",
+      "tags": ["sweeper", "shrink"],
+      "confidence": "curated",
+      "playaround": "Small boards can disappear to the cycling mode or mass shrink effect."
+    },
+    "Lightning Helix": {
+      "category": "damage",
+      "group": "spot_removal",
+      "tags": ["damage", "lifegain", "instant"],
+      "confidence": "curated",
+      "playaround": "Three-toughness creatures and low life totals are both exposed when Boros colors hold up mana."
+    },
+    "Nowhere to Run": {
+      "category": "shrink",
+      "group": "spot_removal",
+      "tags": ["shrink", "enchantment"],
+      "confidence": "curated",
+      "playaround": "Static shrink effects can make combat math and future damage-based removal worse for your creature."
+    },
+    "Perilous Snare": {
+      "category": "temporary_exile",
+      "group": "spot_removal",
+      "tags": ["exile", "artifact", "temporary"],
+      "confidence": "curated",
+      "playaround": "Artifact removal can free the exiled permanent later."
+    },
+    "Pinnacle Starcage": {
+      "category": "sweeper_exile",
+      "group": "board_wipe",
+      "tags": ["exile", "sweeper"],
+      "confidence": "curated",
+      "playaround": "Do not assume destruction protection handles exile-based sweepers."
+    },
+    "Reclamation Sage": {
+      "category": "artifact_enchantment",
+      "group": "spot_removal",
+      "tags": ["artifact", "enchantment", "creature"],
+      "confidence": "curated",
+      "playaround": "Artifacts and enchantments are vulnerable to creature-based answers in green decks."
+    },
+    "Sheltered by Ghosts": {
+      "category": "temporary_exile",
+      "group": "spot_removal",
+      "tags": ["exile", "aura", "temporary"],
+      "confidence": "curated",
+      "playaround": "Kill or bounce the enchanted creature in response, or remove the Aura later to return the exiled permanent."
+    },
+    "Shoot the Sheriff": {
+      "category": "destroy",
+      "group": "spot_removal",
+      "tags": ["destroy"],
+      "confidence": "curated",
+      "playaround": "Check the outlaw restriction before assuming every creature is vulnerable."
+    },
+    "Strategic Betrayal": {
+      "category": "edict",
+      "group": "spot_removal",
+      "tags": ["sacrifice", "edict"],
+      "confidence": "curated",
+      "playaround": "Edict effects punish single-threat boards; keep a low-value creature available when possible."
+    },
+    "Three Steps Ahead": {
+      "category": "modal_counterspell",
+      "group": "counterspell",
+      "tags": ["counter", "modal", "spree"],
+      "confidence": "curated",
+      "playaround": "Blue decks can hold up a flexible counterspell while still threatening other modes."
+    },
+    "Tragic Trajectory": {
+      "category": "destroy",
+      "group": "spot_removal",
+      "tags": ["destroy"],
+      "confidence": "curated",
+      "playaround": "Play as though black decks can answer one key creature at instant speed unless proven otherwise."
+    },
+    "Unsummon": {
+      "category": "bounce",
+      "group": "bounce_tempo",
+      "tags": ["bounce", "tempo", "instant"],
+      "confidence": "curated",
+      "playaround": "Auras, counters, and expensive creatures are vulnerable to cheap tempo loss."
+    }
+  }
+}
